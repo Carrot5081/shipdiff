@@ -1,0 +1,87 @@
+# ShipDiff Verified Public Data Sources (Live-Checked 2026-12-30)
+# STRICT COMPLIANCE: Zero CAPTCHA bypassing, PII author_name hashed with SHA-256 on ingest.
+# Permanently BLOCKED sources: Reddit (.json 403 / .rss 404), YouTube permanent static cache (ToS III.E.4 30-day rule),
+# Xiaohongshu / Amazon / JD / Taobao / Bilibili WBI / Trustpilot / G2 / Wayback SPA scraping.
+
+matchups:
+  dji_vs_insta360:
+    display_name_neutral: "Aerial Imaging App A vs. Action Camera App B"
+    display_name_real: "DJI (Fly / Mimo) vs. Insta360"
+    diff_strategy: "cross_region_scissors_and_sdk_issues" # Honest: Apple RSS capped at 500/country; DJI Fly not on Google Play
+    apple_countries: ["us", "cn", "gb", "jp", "de", "ca", "au"]
+    brands:
+      dji:
+        apple_apps:
+          - { name: "DJI Fly", id: "1479649251", markets: ["us", "cn", "gb", "jp", "de", "ca", "au"] }
+          - { name: "DJI Mimo", id: "1431720653", markets: ["us", "cn", "gb", "jp", "de"] }
+        google_play_packages: [] # DJI Fly is sideload-only (not on Google Play); skip Play cleanly
+        github_repos: ["dji-sdk/Mobile-SDK-Android-V5", "dji-sdk/Cloud-API-2"]
+      insta360:
+        apple_apps:
+          - { name: "Insta360", id: "1491299654", markets: ["us", "cn", "gb", "jp", "de", "ca", "au"] }
+        google_play_packages:
+          - { name: "Insta360", package: "com.arashivision.insta360akiko", lang_country_pairs: [["en", "us"], ["de", "de"], ["ja", "jp"]] }
+        github_repos: []
+
+  capcut_vs_filmora:
+    display_name_neutral: "Mobile Video Editor A vs. Editor B (+ Portrait App C)"
+    display_name_real: "CapCut / 剪映 vs. Filmora / 万兴喵影 (+ Wink Slice)"
+    diff_strategy: "longitudinal_play_versions_and_paywall_cohort" # Google Play deep pagination supports true multi-version Diff
+    apple_countries: ["us", "cn", "gb", "jp", "de"]
+    brands:
+      capcut:
+        apple_apps:
+          - { name: "CapCut", id: "1500855883", markets: ["us", "gb", "jp", "de"] }
+          - { name: "剪映", id: "1458072671", markets: ["cn"] }
+        google_play_packages:
+          - { name: "CapCut", package: "com.lemon.lvoverseas", lang_country_pairs: [["en", "us"], ["de", "de"], ["ja", "jp"]] }
+      filmora:
+        apple_apps:
+          - { name: "Filmora", id: "1019382747", markets: ["us", "gb", "jp", "de"] }
+          - { name: "万兴喵影", id: "6443615873", markets: ["cn"] }
+        google_play_packages:
+          - { name: "Filmora", package: "com.wondershare.filmorago", lang_country_pairs: [["en", "us"], ["de", "de"], ["ja", "jp"]] }
+      wink_benchmark:
+        apple_apps:
+          - { name: "Wink", id: "1594288016", markets: ["us", "cn"] }
+        google_play_packages:
+          - { name: "Wink", package: "com.meitu.wink", lang_country_pairs: [["en", "us"]] }
+
+  anker_vs_ecoflow:
+    display_name_neutral: "Smart Power & Hardware Ecosystem A vs. Energy Brand B"
+    display_name_real: "Anker (Power / soundcore / eufy) vs. EcoFlow"
+    diff_strategy: "longitudinal_play_versions_and_support_reply_audit" # Highlights Play replyContent support-rate & latency audit
+    apple_countries: ["us", "cn", "gb", "jp", "de"]
+    brands:
+      anker:
+        apple_apps:
+          - { name: "Anker Power", id: "1635029057", markets: ["us", "gb", "de", "jp"] }
+          - { name: "soundcore", id: "1331876603", markets: ["us", "cn", "de", "jp"] }
+          - { name: "eufy Security", id: "1424956516", markets: ["us", "gb", "de"] }
+        google_play_packages:
+          - { name: "Anker Power", package: "com.zhixin.controller", lang_country_pairs: [["en", "us"], ["de", "de"]] }
+          - { name: "soundcore", package: "com.oceanwing.soundcore", lang_country_pairs: [["en", "us"], ["de", "de"]] }
+          - { name: "eufy Security", package: "com.oceanwing.battery.cam", lang_country_pairs: [["en", "us"]] }
+      ecoflow:
+        apple_apps:
+          - { name: "EcoFlow", id: "1506693140", markets: ["us", "cn", "gb", "jp", "de"] }
+        google_play_packages:
+          - { name: "EcoFlow", package: "com.ecoflow", lang_country_pairs: [["en", "us"], ["de", "de"], ["ja", "jp"]] }
+
+  byod_internal_tickets:
+    display_name_neutral: "Enterprise Internal Support & Merchant Feedback (BYOD CSV Demo)"
+    display_name_real: "BYOD 企业内网工单与本地生活商家反馈实弹流"
+    diff_strategy: "internal_release_sprint_diff"
+    csv_fixture: "engine/fixtures/byod_sample.csv"
+
+optional_matchups_phase2:
+  bambu_vs_orca:
+    display_name_neutral: "Desktop Slicer & Hardware Ecosystem A vs. Open-Source Rival B"
+    display_name_real: "Bambu Lab (BambuStudio + Handy) vs. OrcaSlicer"
+    github_repos: ["bambulab/BambuStudio", "SoftFever/OrcaSlicer"]
+    discourse_json: "https://forum.bambulab.com/latest.json"
+    apple_apps:
+      - { name: "Bambu Handy US", id: "1625671285", markets: ["us", "gb", "de"] }
+      - { name: "Bambu Handy CN", id: "1625038842", markets: ["cn"] }
+    google_play_packages:
+      - { name: "Bambu Handy", package: "bbl.intl.bambulab.com", lang_country_pairs: [["en", "us"]] }
