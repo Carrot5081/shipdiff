@@ -1,0 +1,168 @@
+{
+  "archive_db_readonly": "engine/data/shipdiff.sqlite",
+  "eval_splits": {
+    "blind_40": {
+      "count": 40,
+      "en_count": 24,
+      "record_ids": [
+        "gplay:capcut_vs_filmora:wink_benchmark:com.meitu.wink:en_us:3ca3c0d4-8115-4ff9-9729-176e9ae0ccf8",
+        "apple:dji_vs_insta360:dji:1479649251:us:14648260334",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:d83ce63a-84e5-49f6-91f1-76443e0b486f",
+        "gplay:dji_vs_insta360:insta360:com.arashivision.insta360akiko:en_us:a0838126-6144-480f-ba51-695bad9a1794",
+        "gplay:dji_vs_insta360:insta360:com.arashivision.insta360akiko:en_us:0efe4856-f4c4-4e17-b37a-b0fc40ad06b7",
+        "apple:capcut_vs_filmora:filmora:1019382747:gb:14951216107",
+        "gplay:anker_vs_ecoflow:ecoflow:com.ecoflow:en_us:8376e56c-f3cb-4357-a841-c6ac2bd4e44f",
+        "gplay:capcut_vs_filmora:wink_benchmark:com.meitu.wink:en_us:388ac973-e546-4a25-8f3d-8f273dc56abd",
+        "gplay:dji_vs_insta360:insta360:com.arashivision.insta360akiko:en_us:812d73f1-9a1c-458f-9742-8cc2f9b63bcc",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.soundcore:en_us:553ad28a-d46a-4b7c-834e-6527856b4f4e",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:abce0c36-3dac-40d5-8b26-5bc6ed649e8e",
+        "apple:dji_vs_insta360:insta360:1491299654:us:14569403936",
+        "apple:anker_vs_ecoflow:anker:1331876603:us:14379240575",
+        "gplay:capcut_vs_filmora:wink_benchmark:com.meitu.wink:en_us:767e65f7-162e-4bfd-aa4a-39ec8b833a2e",
+        "gplay:dji_vs_insta360:insta360:com.arashivision.insta360akiko:en_us:9d238db2-fb6b-4c65-a040-e8f1457d6178",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.soundcore:en_us:22f9d633-cbfc-4ddf-b3cb-7d4ddb66c9d8",
+        "gplay:capcut_vs_filmora:wink_benchmark:com.meitu.wink:en_us:2cb2f80c-c09b-4ce1-998b-5994b631d094",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:6be6a74c-2cf6-4a42-a57f-8dea56001386",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:3a268d6d-f735-4ae5-8672-e868571294b8",
+        "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:44cd929f-98ab-4b7d-849d-bf0767c4c5ce",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:330733e2-0870-401e-a3a6-4e270123bee6",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.soundcore:en_us:17e7e06c-8474-4452-b1bd-8126d7760d15",
+        "gplay:capcut_vs_filmora:capcut:com.lemon.lvoverseas:en_us:4f3f6370-d2c9-4897-9849-b1e8146b0324",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:5dbaf3c3-f6c9-47fb-a017-d03a1ea26cbf",
+        "apple:capcut_vs_filmora:wink_benchmark:1594288016:cn:14776997252",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14954535279",
+        "apple:capcut_vs_filmora:wink_benchmark:1594288016:cn:14843749278",
+        "apple:capcut_vs_filmora:wink_benchmark:1594288016:cn:14768299290",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14935642933",
+        "apple:capcut_vs_filmora:wink_benchmark:1594288016:cn:14804453407",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14953118382",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14931688483",
+        "apple:dji_vs_insta360:dji:1431720653:cn:14907257094",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14951386044",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14927735446",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14927197766",
+        "apple:dji_vs_insta360:dji:1479649251:cn:14273497160",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14921386208",
+        "apple:dji_vs_insta360:dji:1479649251:cn:14265416482",
+        "apple:capcut_vs_filmora:wink_benchmark:1594288016:cn:14768228681"
+      ],
+      "zh_count": 16
+    },
+    "dev_20": {
+      "count": 20,
+      "en_count": 12,
+      "record_ids": [
+        "gplay:dji_vs_insta360:insta360:com.arashivision.insta360akiko:en_us:bc601874-5bad-4720-85fa-328475170abb",
+        "gplay:anker_vs_ecoflow:anker:com.zhixin.controller:en_us:1b032bb4-c447-4a51-9fda-0be636b29829",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:35db1e76-bc49-4fc3-a8cd-2468a5cb3fa0",
+        "apple:dji_vs_insta360:dji:1479649251:ca:14759096562",
+        "apple:anker_vs_ecoflow:anker:1331876603:us:14452918266",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.soundcore:en_us:2bd5fa47-746a-4361-8068-b1a2aa4a97ba",
+        "gplay:dji_vs_insta360:insta360:com.arashivision.insta360akiko:en_us:a6d17db4-9289-4081-9f0a-1dfc215c978e",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.soundcore:en_us:9a6527e6-0d0b-4ff1-a8d8-61641be2f229",
+        "gplay:anker_vs_ecoflow:anker:com.oceanwing.battery.cam:en_us:a18ad09c-3e93-47f3-b6ab-fcff6a131af4",
+        "apple:dji_vs_insta360:dji:1479649251:us:14523721856",
+        "apple:anker_vs_ecoflow:ecoflow:1506693140:gb:14430268152",
+        "apple:anker_vs_ecoflow:ecoflow:1506693140:us:14611958628",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14949807447",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14936217816",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14955201941",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14921556521",
+        "apple:dji_vs_insta360:dji:1479649251:cn:14282066033",
+        "apple:capcut_vs_filmora:wink_benchmark:1594288016:cn:14811672362",
+        "apple:capcut_vs_filmora:capcut:1458072671:cn:14931996874",
+        "apple:capcut_vs_filmora:wink_benchmark:1594288016:cn:14796135847"
+      ],
+      "zh_count": 8
+    },
+    "excluded_sources": [
+      "old_120_golden_set",
+      "golden_candidates",
+      "byod_csv",
+      "showcase_record_id",
+      "fresh_16_live_ids"
+    ]
+  },
+  "fresh_16_live_ids": [
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:905c0986-4804-4c62-b18b-9c89b7c66524",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:820646c5-1521-4015-acc8-2fd4b43b1c9e",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:2ca383ea-0f29-4be4-9638-c238f99ce2b5",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:20d2b7cd-01f7-46b4-9055-3ce6ae6a25bf",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:d1477177-0ae4-436f-a429-eb7ffffd543e",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:012ac71d-4adc-47db-9f1b-43a8e6c91976",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:12fec47a-a093-4593-907c-93512ef2f08b",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:391a8524-c509-4905-9689-06297e06603f",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:ab1133be-6a66-4f57-8d46-6921c256a7ae",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:21e16de6-5af7-4e15-920a-2821d8c6e6cf",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:de_de:a292cbbc-bc78-45bf-8b43-6a73bf054700",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:de_de:2c1cb6a1-28cc-46f2-8660-a152b6f488ce",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:de_de:4340e203-c317-4593-bba8-a7feccabf59a",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:de_de:74f1b172-4e0e-448a-9616-0dba28867668",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:ja_jp:58e0829a-a7ad-4217-8944-1b11a020c859",
+    "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:ja_jp:1e1d5c3c-32a5-44b8-87be-9b4d58e36261"
+  ],
+  "preregistered_at": "2026-12-31T01:05:00Z",
+  "primary_story": {
+    "brand_id": "filmora",
+    "case_id": "filmora_version_cohort_audit",
+    "early_versions": [
+      "3.1.1",
+      "3.1.4",
+      "13.8.61",
+      "14.4.25",
+      "14.4.48",
+      "14.4.55",
+      "14.9.12",
+      "14.9.63",
+      "14.9.82",
+      "14.9.95",
+      "15.0.01",
+      "15.0.50",
+      "15.1.09"
+    ],
+    "expected_early": {
+      "k": 174,
+      "n": 380
+    },
+    "expected_late": {
+      "k": 362,
+      "n": 1081
+    },
+    "late_versions": [
+      "15.1.50",
+      "15.2.52",
+      "15.6.99",
+      "15.7.01",
+      "15.7.02",
+      "15.7.50",
+      "15.7.61",
+      "15.7.70",
+      "15.7.80",
+      "15.7.85",
+      "15.7.86",
+      "15.7.90",
+      "15.7.96"
+    ],
+    "matchup_id": "capcut_vs_filmora",
+    "package": "com.wondershare.filmorago",
+    "showcase_record_id": "gplay:capcut_vs_filmora:filmora:com.wondershare.filmorago:en_us:593c7161-a289-435b-92e0-8d0779e0c7d4",
+    "source": "google_play"
+  },
+  "regression_fixtures": {
+    "capcut_vs_filmora_primary": [
+      "capcut",
+      "filmora"
+    ],
+    "capcut_vs_filmora_reference_only": [
+      "wink_benchmark"
+    ],
+    "expected_capcut_filmora_unreplied_low": 1756,
+    "expected_dji_play_unreplied_low_extracted": 15,
+    "expected_dji_play_unreplied_low_total": 132,
+    "expected_github_issues": 577,
+    "expected_github_releases": 30,
+    "expected_wink_unreplied_low": 131
+  },
+  "schema_version": "3.0.0",
+  "seed": 20261231
+}
