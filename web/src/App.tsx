@@ -1,484 +1,318 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { MonitorPlay, Moon, Sun, AlertCircle, RotateCcw } from 'lucide-react';
 import type {
-  EvalReport,
-  EvidenceRecord,
-  ExperienceMode,
-  Manifest,
-  MatchupEvidence,
-  MatchupSummary,
-  TabId,
-  ThemeMode,
-  UiLang,
-  ViewMode,
-} from './types/shipdiff';
-import {
-  fetchEvalReport,
-  fetchManifest,
-  fetchMatchupEvidence,
-  fetchMatchupSummary,
-} from './lib/dataLoader';
-import {
-  applyTheme,
-  getInitialExperienceMode,
-  getInitialLang,
-  getInitialTheme,
-  getInitialViewMode,
-  persistLang,
-  syncExperienceModeToUrl,
-  syncViewModeToUrl,
-} from './lib/compliance';
-import { formatInt, getMatchupShortLabel, shortHash } from './lib/format';
-import { TopBar } from './components/TopBar';
-import { EmptyState } from './components/EmptyState';
-import { CommandPalette } from './components/CommandPalette';
-import { EvidenceDrawer } from './components/EvidenceDrawer';
-import { InspectorDrawer } from './components/InspectorDrawer';
-import { DataScopeModal } from './components/DataScopeModal';
-import { VerdictView } from './components/verdict/VerdictView';
-import { EvidenceView } from './components/evidence/EvidenceView';
-import { TicketsView } from './components/tickets/TicketsView';
-import { AuditView } from './components/audit/AuditView';
+  CitationV3,
+  LoadedV3Bundle,
+  MetricV3,
+  V3ExpMode,
+  V3Lang,
+  V3TabId,
+  V3Theme,
+} from './v3/types';
+import { loadV3Bundle } from './v3/dataLoaderV3';
+import { StoryView } from './v3/components/StoryView';
+import { ReviewConclusionView } from './v3/components/ReviewConclusionView';
+import { EvidenceExplorerV3 } from './v3/components/EvidenceExplorerV3';
+import { AuditArchiveView } from './v3/components/AuditArchiveView';
+import { CitationDetailDrawer, SqlInspectorDrawer } from './v3/components/DrawersV3';
+
+function getInitialParam(key: string): string | null {
+  try {
+    return new URLSearchParams(window.location.search).get(key);
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
-  const [mode, setMode] = useState<ViewMode>(() => getInitialViewMode());
-  const [expMode, setExpMode] = useState<ExperienceMode>(() => getInitialExperienceMode());
-  const [lang, setLang] = useState<UiLang>(() => getInitialLang());
-  const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
-  const [activeTab, setActiveTab] = useState<TabId>('verdict');
+  const [activeTab, setActiveTab] = useState<V3TabId>('story');
+  const [lang, setLang] = useState<V3Lang>(() => (getInitialParam('lang') === 'en' ? 'en' : 'zh'));
+  const [expMode, setExpMode] = useState<V3ExpMode>(() =>
+    getInitialParam('mode') === 'engineer' ? 'engineer' : 'reader'
+  );
+  const [presentMode, setPresentMode] = useState<boolean>(() => getInitialParam('present') === '1');
+  const [theme, setTheme] = useState<V3Theme>(() => {
+    try {
+      return localStorage.getItem('shipdiff_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
 
-  const [manifest, setManifest] = useState<Manifest | null>(null);
-  const [manifestState, setManifestState] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [manifestError, setManifestError] = useState<string>('');
+  // Anti-bleed request generation guard (G09): errors take precedence, stale responses NEVER land!
+  const requestGenRef = useRef(0);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadError, setLoadError] = useState<string>('');
+  const [bundle, setBundle] = useState<LoadedV3Bundle | null>(null);
 
-  const [activeMatchupId, setActiveMatchupId] = useState<string>('');
-  const [summary, setSummary] = useState<MatchupSummary | null>(null);
-  const [evidence, setEvidence] = useState<MatchupEvidence | null>(null);
-  const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
-  const [matchupState, setMatchupState] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [matchupError, setMatchupError] = useState<string>('');
-
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [scopeOpen, setScopeOpen] = useState(false);
-  const [selectedRecord, setSelectedRecord] = useState<EvidenceRecord | null>(null);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [focusedStatId, setFocusedStatId] = useState<string | null>(null);
-  const [evidenceFilterHint, setEvidenceFilterHint] = useState<{
-    category?: string;
-    rationalPain?: boolean;
-    unreplied?: boolean;
-  }>({});
+  const [selectedCitation, setSelectedCitation] = useState<CitationV3 | null>(null);
+  const [inspectedMetric, setInspectedMetric] = useState<MetricV3 | null>(null);
 
   const isZh = lang === 'zh';
 
-  // Ensure initial theme class matches stored preference
   useEffect(() => {
-    applyTheme(theme);
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem('shipdiff_theme', theme);
+    } catch {
+      // ignore
+    }
   }, [theme]);
 
-  const loadManifest = useCallback(() => {
-    const controller = new AbortController();
-    setManifestState('loading');
-    fetchManifest(controller.signal)
-      .then((data) => {
-        setManifest(data);
-        if (data.matchups.length > 0) {
-          setActiveMatchupId((prev) =>
-            prev && data.matchups.some((m) => m.id === prev) ? prev : data.matchups[0].id
-          );
-        }
-        setManifestState('ready');
-      })
-      .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        setManifestError(err instanceof Error ? err.message : String(err));
-        setManifestState('error');
-      });
-    return () => controller.abort();
-  }, []);
-
   useEffect(() => {
-    const cleanup = loadManifest();
-    const evalController = new AbortController();
-    fetchEvalReport(evalController.signal)
-      .then((rep) => setEvalReport(rep))
-      .catch(() => setEvalReport(null));
-    return () => {
-      cleanup();
-      evalController.abort();
-    };
-  }, [loadManifest]);
+    document.documentElement.classList.toggle('present-mode', presentMode);
+  }, [presentMode]);
 
-  const loadMatchup = useCallback((id: string) => {
-    if (!id) return () => {};
+  const fetchAll = useCallback(() => {
+    const gen = ++requestGenRef.current;
     const controller = new AbortController();
-    setMatchupState('loading');
-    setSelectedRecord(null);
-    setFocusedStatId(null);
+    setLoadState('loading');
+    setLoadError('');
+    setSelectedCitation(null);
+    setInspectedMetric(null);
 
-    Promise.all([
-      fetchMatchupSummary(id, controller.signal),
-      fetchMatchupEvidence(id, controller.signal),
-    ])
-      .then(([sum, ev]) => {
-        setSummary(sum);
-        setEvidence(ev);
-        setMatchupState('ready');
+    loadV3Bundle(controller.signal)
+      .then((loaded) => {
+        if (gen !== requestGenRef.current) return;
+        setBundle(loaded);
+        setLoadState('ready');
       })
       .catch((err: unknown) => {
+        if (gen !== requestGenRef.current) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        setMatchupError(err instanceof Error ? err.message : String(err));
-        setMatchupState('error');
+        setBundle(null); // Clear stale data strictly on error (G09)
+        setLoadError(err instanceof Error ? err.message : String(err));
+        setLoadState('error');
       });
 
     return () => controller.abort();
   }, []);
 
   useEffect(() => {
-    if (!activeMatchupId) return;
-    return loadMatchup(activeMatchupId);
-  }, [activeMatchupId, loadMatchup]);
+    return fetchAll();
+  }, [fetchAll]);
 
-  // Global keyboard shortcuts: ⌘K / Ctrl+K for search, ~ / ` for Engineer Mode + Inspector toggle
+  // Keyboard shortcut `~` toggles Engineer Mode on desktop
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isEditable =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
+      if (e.key === '`' || e.key === '~') {
         e.preventDefault();
-        setSearchOpen((v) => !v);
-        return;
-      }
-      if (!isEditable && (e.key === '`' || e.key === '~')) {
-        e.preventDefault();
-        setExpMode((prev) => {
-          const next: ExperienceMode = prev === 'reader' ? 'engineer' : 'reader';
-          syncExperienceModeToUrl(next);
-          return next;
-        });
-        setInspectorOpen((v) => !v);
+        setExpMode((m) => (m === 'reader' ? 'engineer' : 'reader'));
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const handleSetViewMode = (next: ViewMode) => {
-    setMode(next);
-    syncViewModeToUrl(next);
-  };
+  const isPublicSafe = bundle?.manifest.visibility === 'public_safe';
 
-  const handleSetExpMode = (next: ExperienceMode) => {
-    setExpMode(next);
-    syncExperienceModeToUrl(next);
-  };
-
-  const handleToggleLang = () => {
-    setLang((prev) => {
-      const next: UiLang = prev === 'zh' ? 'en' : 'zh';
-      persistLang(next);
-      return next;
-    });
-  };
-
-  const handleToggleTheme = () => {
-    setTheme((prev) => {
-      const next: ThemeMode = prev === 'light' ? 'dark' : 'light';
-      applyTheme(next);
-      return next;
-    });
-  };
-
-  const evidenceById = useMemo(() => {
-    const map = new Map<string, EvidenceRecord>();
-    if (evidence) {
-      for (const r of evidence.records) map.set(r.record_id, r);
-    }
-    return map;
-  }, [evidence]);
-
-  const handleOpenEvidenceId = (recordId: string) => {
-    const found = evidenceById.get(recordId);
-    if (found) setSelectedRecord(found);
-  };
-
-  const handleSelectStat = (statId: string) => {
-    if (statId) setFocusedStatId(statId);
-    setInspectorOpen(true);
-  };
-
-  const handleNavigateEvidenceFilter = (filter: {
-    category?: string;
-    rationalPain?: boolean;
-    unreplied?: boolean;
-  }) => {
-    setEvidenceFilterHint({ ...filter });
-    setActiveTab('evidence');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  const taxonomyVersion = summary?.taxonomy_version ?? manifest?.taxonomy_version ?? 'v1.0.0';
+  const tabs: { id: V3TabId; zh: string; en: string }[] = [
+    { id: 'story', zh: '版本复盘', en: 'Version Story' },
+    { id: 'review', zh: '复查结论', en: 'Review Agent' },
+    { id: 'evidence', zh: '证据原声', en: 'Evidence' },
+    { id: 'audit', zh: '审计排雷', en: 'Audit & Canary' },
+  ];
 
   return (
-    <div className="flex min-h-[100dvh] flex-col bg-[var(--apple-canvas)] text-[var(--apple-ink-1)]">
-      <TopBar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        expMode={expMode}
-        onSetExpMode={handleSetExpMode}
-        lang={lang}
-        onToggleLang={handleToggleLang}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        onOpenSearch={() => setSearchOpen(true)}
-      />
+    <div className="min-h-[100dvh] flex flex-col bg-[var(--apple-canvas)] text-[var(--apple-ink-1)]">
+      {/* 56px Sticky Apple Frosted-Glass TopBar */}
+      <header className="apple-glass-nav sticky top-0 z-40">
+        <div className="max-w-[1120px] mx-auto px-4 sm:px-6 min-h-[56px] py-2 flex flex-wrap items-center justify-between gap-3">
+          {/* Brand Mark */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="w-7 h-7 rounded-lg bg-[var(--apple-blue)] text-white inline-flex items-center justify-center font-bold text-xs shadow-xs">
+              SD
+            </span>
+            <span className="font-semibold tracking-tight text-sm text-[var(--apple-ink-1)]">
+              ShipDiff
+            </span>
+            <span className="hidden sm:inline text-xs px-2 py-0.5 rounded-full bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)]">
+              V3
+            </span>
+          </div>
 
-      <main className="mx-auto w-full max-w-[1120px] flex-1 px-4 pb-16 pt-6 sm:px-6 sm:pt-8">
-        {/* Canvas Scene Bar: 1 short line + 4 horizontal scene pills + Data Scope link */}
-        {manifest && manifest.matchups.length > 0 && (
-          <div className="mb-7 space-y-3 sm:mb-8">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[14px] font-medium text-[var(--apple-ink-2)]">
-                {isZh
-                  ? '用真实用户原话，还原版本与竞品差异'
-                  : 'Real user voices behind release and competitive shifts'}
-              </p>
+          {/* Center Apple Segmented Navigation */}
+          <nav
+            aria-label={isZh ? '主导航' : 'Primary Navigation'}
+            className="flex items-center gap-1 p-1 rounded-full bg-[var(--apple-surface-subtle)] overflow-x-auto no-scrollbar max-w-full"
+          >
+            {tabs.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[var(--apple-surface)] text-[var(--apple-ink-1)] shadow-xs'
+                      : 'text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)]'
+                  }`}
+                >
+                  {isZh ? tab.zh : tab.en}
+                </button>
+              );
+            })}
+          </nav>
 
+          {/* Right Controls: Reader/Engineer + 720p Present Mode + Lang + Theme */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="inline-flex rounded-full p-0.5 bg-[var(--apple-surface-subtle)] text-xs">
               <button
                 type="button"
-                onClick={() => setScopeOpen(true)}
-                className="inline-flex items-center gap-0.5 whitespace-nowrap text-[13px] font-medium text-[var(--apple-blue-link)] transition-opacity hover:opacity-80"
+                onClick={() => setExpMode('reader')}
+                className={`px-2.5 py-1 rounded-full font-medium cursor-pointer ${
+                  expMode === 'reader'
+                    ? 'bg-[var(--apple-surface)] text-[var(--apple-ink-1)] shadow-xs'
+                    : 'text-[var(--apple-ink-2)]'
+                }`}
               >
-                <span>{isZh ? '数据口径与视角说明' : 'Data scope & perspective'}</span>
-                <ChevronRight className="h-3.5 w-3.5" />
+                {isZh ? '简洁阅读' : 'Reader'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpMode('engineer')}
+                className={`px-2.5 py-1 rounded-full font-medium cursor-pointer ${
+                  expMode === 'engineer'
+                    ? 'bg-[var(--apple-blue)] text-white'
+                    : 'text-[var(--apple-ink-2)]'
+                }`}
+              >
+                {isZh ? '工程师模式' : 'Engineer'}
               </button>
             </div>
 
-            <div
-              role="tablist"
-              aria-label={isZh ? '切换分析案例' : 'Select case matchup'}
-              className="flex flex-wrap items-center gap-2"
+            <button
+              type="button"
+              onClick={() => setPresentMode((v) => !v)}
+              title={isZh ? '720p 视频面试演示模式（放大字号、高对比、去毛玻璃）' : '720p Screen-Share Presentation Mode'}
+              className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium cursor-pointer ${
+                presentMode
+                  ? 'bg-[var(--apple-blue)] text-white'
+                  : 'bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)]'
+              }`}
             >
-              {manifest.matchups.map((m) => {
-                const active = activeMatchupId === m.id;
-                const label = getMatchupShortLabel(m, mode, lang);
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => {
-                      setActiveMatchupId(m.id);
-                      setEvidenceFilterHint({});
-                    }}
-                    className={`inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-4 py-2 text-[13px] font-medium transition-all ${
-                      active
-                        ? 'bg-[var(--apple-ink-1)] text-[var(--apple-surface)] shadow-sm'
-                        : 'bg-[var(--apple-surface)] text-[var(--apple-ink-2)] shadow-[var(--apple-shadow-card)] hover:text-[var(--apple-ink-1)]'
-                    }`}
-                  >
-                    <span>{label}</span>
-                    <span
-                      className={`text-[12px] tabular-nums ${
-                        active ? 'opacity-75' : 'text-[var(--apple-ink-3)]'
-                      }`}
-                    >
-                      {formatInt(m.total_raw)}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
+              <MonitorPlay className="w-3.5 h-3.5" />
+              <span>{isZh ? '演示模式' : 'Present'}</span>
+            </button>
 
-        {/* Active View */}
-        {manifestState === 'loading' ? (
-          <EmptyState mode="loading" lang={lang} />
-        ) : manifestState === 'error' ? (
-          <EmptyState
-            mode="error"
-            lang={lang}
-            message={
-              isZh
-                ? `无法读取 ./data/manifest.json（${manifestError}）。`
-                : `Failed to load ./data/manifest.json (${manifestError}).`
-            }
-            onRetry={loadManifest}
-          />
-        ) : !manifest || manifest.matchups.length === 0 ? (
-          <EmptyState mode="empty" lang={lang} />
-        ) : matchupState === 'loading' || !summary || !evidence ? (
-          matchupState === 'error' ? (
-            <EmptyState
-              mode="error"
-              lang={lang}
-              message={
-                isZh
-                  ? `案例「${activeMatchupId}」加载失败（${matchupError}）。`
-                  : `Failed to load matchup "${activeMatchupId}" (${matchupError}).`
-              }
-              onRetry={() => loadMatchup(activeMatchupId)}
-            />
-          ) : (
-            <EmptyState mode="loading" lang={lang} />
-          )
+            <button
+              type="button"
+              onClick={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
+              className="px-2.5 py-1.5 rounded-full text-xs font-medium bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)] cursor-pointer"
+            >
+              {isZh ? 'EN' : '中'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              aria-label={isZh ? '切换深浅色' : 'Toggle theme'}
+              className="p-1.5 rounded-full bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)] cursor-pointer"
+            >
+              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Container */}
+      <main className="flex-1 w-full max-w-[1120px] mx-auto px-4 sm:px-6 py-7 sm:py-9">
+        {loadState === 'error' ? (
+          <div className="apple-card p-10 text-center space-y-4 max-w-lg mx-auto">
+            <AlertCircle className="w-8 h-8 mx-auto text-[var(--apple-red)]" />
+            <h2 className="text-lg font-semibold text-[var(--apple-ink-1)]">
+              {isZh ? '快照加载失败（已清空旧数据防串案）' : 'Failed to Load Snapshot (Stale State Cleared)'}
+            </h2>
+            <p className="text-xs font-mono text-[var(--apple-ink-2)]">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => fetchAll()}
+              className="inline-flex items-center gap-1.5 px-5 py-2 rounded-full text-sm font-medium bg-[var(--apple-blue)] text-white cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>{isZh ? '重试加载' : 'Retry'}</span>
+            </button>
+          </div>
+        ) : loadState === 'loading' || !bundle ? (
+          <div className="apple-card p-12 text-center text-sm text-[var(--apple-ink-2)]">
+            {isZh ? '正在校验快照摘要与版本清单…' : 'Verifying snapshot manifest…'}
+          </div>
         ) : (
           <>
-            {activeTab === 'verdict' && (
-              <VerdictView
-                summary={summary}
-                mode={mode}
-                expMode={expMode}
+            {/* Preserve tab state via CSS visibility (zero unmount/rebuild lag!) */}
+            <div className={activeTab === 'story' ? 'block' : 'hidden'}>
+              <StoryView
+                report={bundle.primaryReport}
+                replayEvents={bundle.replayEvents}
                 lang={lang}
-                theme={theme}
-                onSelectStat={handleSelectStat}
-                onOpenEvidenceId={handleOpenEvidenceId}
-                onNavigateEvidenceFilter={handleNavigateEvidenceFilter}
-                onEnableEngineerMode={() => handleSetExpMode('engineer')}
-              />
-            )}
-
-            {activeTab === 'evidence' && (
-              <EvidenceView
-                evidence={evidence}
-                mode={mode}
                 expMode={expMode}
-                lang={lang}
-                theme={theme}
-                selectedRecordId={selectedRecord?.record_id ?? null}
-                initialCategory={evidenceFilterHint.category}
-                initialRationalPain={evidenceFilterHint.rationalPain}
-                initialUnreplied={evidenceFilterHint.unreplied}
-                onSelectRecord={(rec) => setSelectedRecord(rec)}
+                isPublicSafe={isPublicSafe}
+                onInspectMetric={(m) => setInspectedMetric(m)}
+                onSelectCitation={(c) => setSelectedCitation(c)}
+                onGoToReview={() => setActiveTab('review')}
               />
-            )}
+            </div>
 
-            {activeTab === 'tickets' && (
-              <TicketsView
-                tickets={summary.tickets}
-                statsRegistry={summary.stats_registry}
-                mode={mode}
-                expMode={expMode}
+            <div className={activeTab === 'review' ? 'block' : 'hidden'}>
+              <ReviewConclusionView
+                report={bundle.primaryReport}
+                presets={bundle.reviewPresets}
                 lang={lang}
-                onSelectStat={handleSelectStat}
-                onOpenEvidenceId={handleOpenEvidenceId}
+                onSelectCitation={(c) => setSelectedCitation(c)}
               />
-            )}
+            </div>
 
-            {activeTab === 'audit' &&
-              (evalReport ? (
-                <AuditView
-                  report={evalReport}
-                  dataHealth={summary.data_health}
-                  knownLimitations={summary.known_limitations}
-                  knownLimitationsZh={summary.known_limitations_zh}
-                  knownLimitationsEn={summary.known_limitations_en}
-                  mode={mode}
-                  expMode={expMode}
-                  lang={lang}
-                  theme={theme}
-                />
-              ) : (
-                <EmptyState
-                  mode="empty"
-                  lang={lang}
-                  message={
-                    isZh
-                      ? '尚未生成 eval_report.json，运行本地评测脚本后即可查看消融对比与混淆矩阵。'
-                      : 'eval_report.json has not been compiled yet.'
-                  }
-                />
-              ))}
+            <div className={activeTab === 'evidence' ? 'block' : 'hidden'}>
+              <EvidenceExplorerV3
+                report={bundle.primaryReport}
+                lang={lang}
+                isPublicSafe={isPublicSafe}
+                onSelectCitation={(c) => setSelectedCitation(c)}
+              />
+            </div>
+
+            <div className={activeTab === 'audit' ? 'block' : 'hidden'}>
+              <AuditArchiveView
+                canary={bundle.canaryTestRun}
+                audit={bundle.historicalAudit}
+                evalV3={bundle.evalV3}
+                lang={lang}
+                onSelectCitation={(c) => setSelectedCitation(c)}
+              />
+            </div>
           </>
         )}
       </main>
 
-      {/* Quiet Footer */}
-      <footer className="border-t border-[var(--apple-hairline)]">
-        <div className="mx-auto flex max-w-[1120px] flex-wrap items-center justify-between gap-3 px-4 py-6 text-[12px] text-[var(--apple-ink-3)] sm:px-6">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className="font-semibold text-[var(--apple-ink-2)]">ShipDiff</span>
-            <span>
-              {isZh
-                ? '只读静态研究工作台 · 默认脱敏学术视角'
-                : 'Read-only static workbench · Neutral by default'}
-            </span>
-            {expMode === 'engineer' && summary && (
-              <span className="font-mono tabular-nums">
-                corpus:{shortHash(summary.corpus_sha256, 10)} · {summary.taxonomy_version}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setScopeOpen(true)}
-              className="text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)]"
-            >
-              {isZh ? '数据口径与视角' : 'Scope & perspective'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setInspectorOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--apple-surface)] px-3 py-1 text-[12px] font-medium text-[var(--apple-ink-2)] shadow-sm transition-colors hover:text-[var(--apple-ink-1)]"
-            >
-              <span>{isZh ? 'SQL 溯源' : 'SQL Inspector'}</span>
-              <span className="desktop-shortcut text-[var(--apple-ink-3)]">~</span>
-            </button>
-          </div>
-        </div>
+      {/* Honest Neutral Footer */}
+      <footer className="max-w-[1120px] w-full mx-auto px-4 sm:px-6 py-6 border-t border-[var(--apple-hairline)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--apple-ink-3)]">
+        <span>
+          {isZh
+            ? 'ShipDiff V3 · 个人公开数据研究演示，非官方观点 · 访客播放静态包时模型请求数为 0'
+            : 'ShipDiff V3 · Personal public-data research demo (unofficial) · Zero visitor LLM requests'}
+        </span>
+        {bundle && (
+          <span className="font-mono">
+            {bundle.manifest.release_id} · {bundle.manifest.snapshot_id} · {bundle.manifest.visibility}
+          </span>
+        )}
       </footer>
 
-      {/* Floating Overlays */}
-      <CommandPalette
-        open={searchOpen}
-        onOpenChange={setSearchOpen}
-        records={evidence?.records ?? []}
-        mode={mode}
+      {/* Floating Drawers */}
+      <CitationDetailDrawer
+        citation={selectedCitation}
         lang={lang}
         expMode={expMode}
-        onSelectRecord={(rec) => setSelectedRecord(rec)}
+        isPublicSafe={isPublicSafe}
+        onClose={() => setSelectedCitation(null)}
       />
-
-      <DataScopeModal
-        open={scopeOpen}
-        onClose={() => setScopeOpen(false)}
-        rows={summary?.data_health ?? []}
-        knownLimitations={summary?.known_limitations ?? []}
-        knownLimitationsZh={summary?.known_limitations_zh}
-        knownLimitationsEn={summary?.known_limitations_en}
-        mode={mode}
-        onSetMode={handleSetViewMode}
+      <SqlInspectorDrawer
+        metric={inspectedMetric}
         lang={lang}
-        expMode={expMode}
-        taxonomyVersion={taxonomyVersion}
-      />
-
-      <EvidenceDrawer
-        record={selectedRecord}
-        onClose={() => setSelectedRecord(null)}
-        mode={mode}
-        lang={lang}
-        expMode={expMode}
-      />
-
-      <InspectorDrawer
-        open={inspectorOpen}
-        onClose={() => setInspectorOpen(false)}
-        summary={summary}
-        focusedStatId={focusedStatId}
-        sqlSamples={evalReport?.sql_provenance_samples}
-        lang={lang}
-        mode={mode}
+        onClose={() => setInspectedMetric(null)}
       />
     </div>
   );

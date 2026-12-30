@@ -280,14 +280,17 @@ def cmd_status(
 
 @app.command("run")
 def cmd_run(
-    byod_csv_path: Optional[Path] = typer.Option(None, "--byod-csv", exists=True, help="Optional BYOD CSV to ingest end-to-end"),
-    matchup: str = typer.Option("byod_internal_tickets", "--matchup", "-m"),
-    batch_size: int = typer.Option(5, "--batch-size"),
-    db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db"),
-    out_dir: Path = typer.Option(DEFAULT_OUT_DIR, "--out-dir"),
+    byod_csv_path: Optional[Path] = typer.Option(None, "--byod-csv", exists=True, help="Optional private BYOD CSV to ingest into isolated private DB"),
+    matchup: str = typer.Option("private_byod_run", "--matchup", "-m"),
+    batch_size: int = typer.Option(8, "--batch-size"),
+    db_path: Path = typer.Option(PROJECT_ROOT / "engine" / "data" / "private" / "private_byod.sqlite", "--db"),
+    out_dir: Path = typer.Option(PROJECT_ROOT / "engine" / "data" / "private" / "out", "--out-dir"),
 ) -> None:
-    """Convenience end-to-end driver: ingest BYOD (optional) -> route -> prepare batches / compile."""
+    """Private BYOD runner (physically isolated from archival SQLite and public web/public/data-v3)."""
     if byod_csv_path is not None:
+        if matchup == "byod_internal_tickets":
+            raise typer.BadParameter("Private BYOD CSV must NEVER reuse synthetic demo matchup_id 'byod_internal_tickets'.")
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = db.init_db(db_path)
         try:
             ingest_res = byod_csv.ingest_byod_csv(
@@ -295,11 +298,88 @@ def cmd_run(
             )
         finally:
             conn.close()
-        typer.echo(f"Ingested BYOD CSV: {ingest_res}")
+        typer.echo(f"Ingested private BYOD CSV into isolated DB: {ingest_res}")
 
-    route_res = router.route_matchup_in_db(matchup, db_path=db_path, select_all=(matchup == "byod_internal_tickets"))
+    route_res = router.route_matchup_in_db(matchup, db_path=db_path, select_all=True)
     prep_res = swarm_batches.prepare_batches(matchup, batch_size=batch_size, db_path=db_path)
-    _echo_json({"matchup_id": matchup, "route": route_res, "batches": prep_res, "out_dir": str(out_dir)})
+    _echo_json({"matchup_id": matchup, "visibility": "private", "route": route_res, "batches": prep_res, "out_dir": str(out_dir)})
+
+
+@app.command("export-v3")
+def cmd_export_v3(
+    visibility: str = typer.Option("local_interview", "--visibility", help="local_interview | public_safe"),
+    out_dir: Path = typer.Option(PROJECT_ROOT / "web" / "public-v3" / "data-v3", "--out-dir"),
+    db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db"),
+) -> None:
+    """Whitelist atomic exporter for ShipDiff V3 static bundle (G01-G05, G15)."""
+    from shipdiff.v3.exporter import export_v3_bundle
+
+    if visibility not in ("local_interview", "public_safe"):
+        raise typer.BadParameter("visibility must be 'local_interview' or 'public_safe'")
+    manifest = export_v3_bundle(db_path=db_path, out_dir=out_dir, visibility=visibility)  # type: ignore[arg-type]
+    _echo_json(manifest)
+
+
+@app.command("review-v3")
+def cmd_review_v3(
+    question: str = typer.Argument(..., help="Conclusion question to audit via bounded ReviewConclusionAgent"),
+    db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db"),
+) -> None:
+    """Run the bounded「复查这句结论」Agent (or deterministic auto-recompute if no API key)."""
+    import os
+    from shipdiff.v3.model_port import OpenAICompatPort
+    from shipdiff.v3.stats_engine import compute_filmora_primary_story, compute_historical_audit_cases, open_readonly_db
+    from shipdiff.v3.tools_and_agent import ReviewConclusionAgent, ScopedReadOnlyToolbox
+
+    conn = open_readonly_db(db_path)
+    try:
+        story = compute_filmora_primary_story(conn)
+        audit = compute_historical_audit_cases(conn)
+    finally:
+        conn.close()
+
+    live_port = None
+    if os.environ.get("DEEPSEEK_API_KEY"):
+        live_port = OpenAICompatPort(provider="deepseek", model="deepseek-chat", base_url="https://api.deepseek.com", api_key_env="DEEPSEEK_API_KEY")
+    elif os.environ.get("DASHSCOPE_API_KEY"):
+        live_port = OpenAICompatPort(provider="qwen", model="qwen-plus", base_url="https://dashscope.aliyuncs.com/compatible-mode/v1", api_key_env="DASHSCOPE_API_KEY")
+
+    agent = ReviewConclusionAgent(ScopedReadOnlyToolbox(story, audit), live_port=live_port)
+    res = agent.review(question)
+    _echo_json(res.__dict__)
+
+
+@app.command("canary-v3")
+def cmd_canary_v3() -> None:
+    """Run physically isolated Canary Self-Check test_run (D16 / PM-2)."""
+    from shipdiff.v3.model_port import run_canary_self_check
+
+    _echo_json(run_canary_self_check())
+
+
+@app.command("mcp-v3")
+def cmd_mcp_v3() -> None:
+    """Launch ShipDiff V3 local stdio MCP Server (3 read-only tools)."""
+    from shipdiff.v3.mcp_server import main as mcp_main
+
+    mcp_main()
+
+
+@app.command("doctor-v3")
+def cmd_doctor_v3(db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db")) -> None:
+    """Pre-demo health check for snapshot integrity, keys, and offline readiness."""
+    import os
+    from shipdiff.v3.stats_engine import DEFAULT_PREREG
+
+    checks = {
+        "archive_sqlite_exists": db_path.exists(),
+        "preregistration_exists": DEFAULT_PREREG.exists(),
+        "v3_bundle_ready": (PROJECT_ROOT / "web" / "public" / "data-v3" / "manifest.json").exists(),
+        "deepseek_key_configured": bool(os.environ.get("DEEPSEEK_API_KEY")),
+        "qwen_key_configured": bool(os.environ.get("DASHSCOPE_API_KEY")),
+        "recommended_demo_mode": "live_agent_ready" if (os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("DASHSCOPE_API_KEY")) else "offline_replay_and_auto_recompute",
+    }
+    _echo_json(checks)
 
 
 if __name__ == "__main__":

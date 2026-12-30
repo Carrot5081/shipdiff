@@ -158,6 +158,96 @@ select:focus-visible {
 }
 
 /* Hide scrollbars cleanly on horizontal pill bars */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* V3 GPU-composited highlighter sweep (transform-only, 60fps safe) */
+@keyframes highlightSweep {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes canaryHaltShake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-3px); }
+  50% { transform: translateX(3px); }
+  75% { transform: translateX(-2px); }
+}
+
+.v3-hl-mark {
+  position: relative;
+  display: inline;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: rgba(255, 214, 10, 0.34);
+  color: var(--apple-ink-1);
+}
+
+.dark .v3-hl-mark {
+  background: rgba(255, 214, 10, 0.24);
+}
+
+.v3-hl-sweep {
+  display: inline-block;
+  transform-origin: left center;
+  animation: highlightSweep 0.42s cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.v3-canary-shake {
+  animation: canaryHaltShake 0.32s ease-in-out 2;
+}
+
+.v3-canary-stripes {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 10px,
+    rgba(215, 0, 21, 0.045) 10px,
+    rgba(215, 0, 21, 0.045) 20px
+  );
+}
+
+/* 720p Video-Interview Presentation Mode (?present=1): larger text, solid surfaces, zero blur/hairlines */
+.present-mode {
+  font-size: 112%;
+}
+.present-mode .v3-hide-present {
+  display: none !important;
+}
+.present-mode main {
+  padding-top: 1rem !important;
+  padding-bottom: 1rem !important;
+}
+.present-mode .apple-card-hero {
+  padding: 1.5rem 2rem !important;
+}
+.present-mode .apple-glass-nav,
+.present-mode .apple-glass-drawer {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  background-color: var(--apple-nav-solid) !important;
+  border-bottom: 2px solid var(--apple-hairline-strong) !important;
+}
+.present-mode .apple-card,
+.present-mode .apple-card-hero {
+  box-shadow: none !important;
+  border: 2px solid var(--apple-hairline-strong) !important;
+}
+.present-mode .v3-hl-mark {
+  background: #FFE566 !important;
+  color: #1D1D1F !important;
+  font-weight: 600;
+}
+
 .no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;

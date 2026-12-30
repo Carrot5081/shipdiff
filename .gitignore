@@ -22,6 +22,7 @@ engine/eval/*.jsonl
 # Generated public static shards containing review excerpts & builds
 web/public/data/
 web/public/data-v3/
+web/public-v3/
 web/dist/
 web/dist-public/
 web/node_modules/

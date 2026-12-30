@@ -1,0 +1,11 @@
+"""ShipDiff V3 deterministic evidence workbench, bounded review agent, and stdio MCP package."""
+
+__all__ = [
+    "contracts",
+    "verifier_v3",
+    "stats_engine",
+    "model_port",
+    "tools_and_agent",
+    "exporter",
+    "mcp_server",
+]
