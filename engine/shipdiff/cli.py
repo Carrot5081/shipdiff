@@ -326,6 +326,7 @@ def cmd_review_v3(
     db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db"),
 ) -> None:
     """Run the bounded「复查这句结论」Agent (or deterministic auto-recompute if no API key)."""
+    import inspect
     import os
     from shipdiff.v3.model_port import OpenAICompatPort
     from shipdiff.v3.stats_engine import compute_filmora_primary_story, compute_historical_audit_cases, open_readonly_db
@@ -344,9 +345,93 @@ def cmd_review_v3(
     elif os.environ.get("DASHSCOPE_API_KEY"):
         live_port = OpenAICompatPort(provider="qwen", model="qwen-plus", base_url="https://dashscope.aliyuncs.com/compatible-mode/v1", api_key_env="DASHSCOPE_API_KEY")
 
-    agent = ReviewConclusionAgent(ScopedReadOnlyToolbox(story, audit), live_port=live_port)
+    tb_params = inspect.signature(ScopedReadOnlyToolbox.__init__).parameters
+    toolbox = (
+        ScopedReadOnlyToolbox(story, audit, db_path=db_path)
+        if "db_path" in tb_params
+        else ScopedReadOnlyToolbox(story, audit)
+    )
+    agent = ReviewConclusionAgent(toolbox, live_port=live_port)
     res = agent.review(question)
     _echo_json(res.__dict__)
+
+
+@app.command("run-fresh-v3")
+def cmd_run_fresh_v3(
+    use_fixture: bool = typer.Option(False, "--use-fixture", help="Run offline deterministic fixture stub (is_live_model=False)"),
+    with_audit: bool = typer.Option(True, "--with-audit/--no-audit", help="Run cross-family L2 audit"),
+    batch_size: int = typer.Option(8, "--batch-size", help="Micro-batch size (1..8)"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", help="Optional custom run_id"),
+    runs_dir: Path = typer.Option(PROJECT_ROOT / "engine" / "data" / "runs", "--runs-dir"),
+    db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db"),
+    prereg_path: Path = typer.Option(PROJECT_ROOT / "engine" / "eval" / "v3_preregistration.json", "--prereg"),
+) -> None:
+    """Run isolated Fresh-16 V3 inference & cross-family audit pipeline into runs/<run_id>/."""
+    from shipdiff.v3.model_port import run_fresh_16_pipeline
+
+    try:
+        summary = run_fresh_16_pipeline(
+            db_path=db_path,
+            prereg_path=prereg_path,
+            runs_dir=runs_dir,
+            run_id=run_id,
+            use_fixture=use_fixture,
+            with_audit=with_audit,
+            batch_size=batch_size,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    _echo_json(summary)
+
+
+@app.command("export-blind-sheet-v3")
+def cmd_export_blind_sheet_v3(
+    out_dir: Path = typer.Option(PROJECT_ROOT / "engine" / "eval" / "blind_sheets", "--out-dir"),
+    db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db"),
+    prereg_path: Path = typer.Option(PROJECT_ROOT / "engine" / "eval" / "v3_preregistration.json", "--prereg"),
+) -> None:
+    """Export zero-leakage dev_20 and blind_40 human blind coding sheets (CSV + JSONL + manifest)."""
+    from shipdiff.v3.eval_v3 import export_blind_sheets_v3
+
+    try:
+        manifest = export_blind_sheets_v3(db_path=db_path, prereg_path=prereg_path, out_dir=out_dir)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    _echo_json(manifest)
+
+
+@app.command("eval-v3")
+def cmd_eval_v3(
+    human_a: Optional[Path] = typer.Option(None, "--human-a", help="Completed primary human blind annotations (.csv/.jsonl/.json)"),
+    preds: Optional[Path] = typer.Option(None, "--preds", help="V3 model predictions (.jsonl/.json)"),
+    human_b: Optional[Path] = typer.Option(None, "--human-b", help="Optional second independent human annotations for Cohen's kappa"),
+    split: str = typer.Option("blind_40", "--split", help="dev_20 | blind_40 | both"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Optional output JSON report path"),
+    run_summary: Optional[Path] = typer.Option(None, "--run-summary", help="Optional fresh_run_summary.json path"),
+    legacy_gold: Optional[Path] = typer.Option(None, "--legacy-gold", help="Optional legacy 120 golden_set.jsonl (isolated regression only)"),
+    legacy_preds: Optional[Path] = typer.Option(None, "--legacy-preds", help="Optional predictions on legacy 120 set"),
+    db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db"),
+    prereg_path: Path = typer.Option(PROJECT_ROOT / "engine" / "eval" / "v3_preregistration.json", "--prereg"),
+) -> None:
+    """Run honest V3 evaluation over completed human blind annotations (refuses missing/blank sheets)."""
+    from shipdiff.v3.eval_v3 import evaluate_v3
+
+    try:
+        report = evaluate_v3(
+            human_a_path=human_a,
+            predictions_path=preds,
+            split=split,  # type: ignore[arg-type]
+            human_b_path=human_b,
+            prereg_path=prereg_path,
+            db_path=db_path,
+            out_path=out,
+            run_summary_path=run_summary,
+            legacy_gold_path=legacy_gold,
+            legacy_preds_path=legacy_preds,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    _echo_json(report)
 
 
 @app.command("canary-v3")
@@ -374,7 +459,7 @@ def cmd_doctor_v3(db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db")) -> N
     checks = {
         "archive_sqlite_exists": db_path.exists(),
         "preregistration_exists": DEFAULT_PREREG.exists(),
-        "v3_bundle_ready": (PROJECT_ROOT / "web" / "public" / "data-v3" / "manifest.json").exists(),
+        "v3_bundle_ready": (PROJECT_ROOT / "web" / "public-v3" / "data-v3" / "manifest.json").exists(),
         "deepseek_key_configured": bool(os.environ.get("DEEPSEEK_API_KEY")),
         "qwen_key_configured": bool(os.environ.get("DASHSCOPE_API_KEY")),
         "recommended_demo_mode": "live_agent_ready" if (os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("DASHSCOPE_API_KEY")) else "offline_replay_and_auto_recompute",

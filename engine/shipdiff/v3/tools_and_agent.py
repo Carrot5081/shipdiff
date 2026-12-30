@@ -2,22 +2,30 @@
 
 Strictly enforces:
 - 3 read-only tools ONLY: `get_stat`, `search_evidence`, `verify_quote` (NO arbitrary SQL/paths/BYOD/paid triggers).
+- Full 1,461 eligible Filmora cohort search via read-only SQLite (`?mode=ro`) with graceful static fallback.
 - Exact version matching (`v2.39` does NOT match `v2.390`) + parameterized escaped LIKE + short CJK terms.
-- Filter-before-limit so target #201 is never lost (G10).
+- Filter-before-limit so target #201+ is never lost (G10).
 - Bounded Agent loop: max 3 model turns, max 4 tool calls, 15s wall-clock cap, duplicate-call breaker,
-  observational causality prohibition gate, and honest distinction between `agent_live` vs `auto_recompute`.
+  truncation hard-guard, observational causality prohibition gate, and honest distinction between
+  `agent_live` vs `auto_recompute`.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sqlite3
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from shipdiff.v3.contracts import SupportStatus
+from shipdiff.v3.contracts import SupportStatus, sha256_short
 from shipdiff.v3.model_port import BudgetGuard, ModelPort
+from shipdiff.v3.stats_engine import _row_to_citation
 from shipdiff.v3.verifier_v3 import detect_prompt_injection, slice_utf16
 
 _VERSION_TOKEN_RE = re.compile(r"^v?(\d+(?:\.\d+)+)$", re.IGNORECASE)
@@ -42,22 +50,149 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _slice_quote_for_row(
+    full_text: str,
+    existing_quote: str | None,
+    kw_terms: list[str],
+    *,
+    target_len: int = 140,
+) -> str:
+    """Return an exact verbatim substring (~140 chars) from `full_text`, centered on matched keyword if needed."""
+    if not full_text:
+        return ""
+
+    clean_existing = (existing_quote or "").strip()
+    existing_valid = bool(clean_existing) and (clean_existing in full_text) and len(clean_existing) <= 200
+
+    matched_spans: list[tuple[str, int, int]] = []
+    full_low = full_text.lower()
+    same_len = len(full_low) == len(full_text)
+    for term in kw_terms:
+        if not term:
+            continue
+        if same_len:
+            idx = full_low.find(term)
+            if idx != -1:
+                matched_spans.append((term, idx, idx + len(term)))
+                continue
+        m = re.search(re.escape(term), full_text, flags=re.IGNORECASE)
+        if m is not None:
+            matched_spans.append((term, m.start(), m.end()))
+
+    if matched_spans:
+        if existing_valid:
+            eq_low = clean_existing.lower()
+            missing_span = next((sp for sp in matched_spans if sp[0] not in eq_low), None)
+            if missing_span is None:
+                return clean_existing
+            _, m_start, m_end = missing_span
+        else:
+            _, m_start, m_end = matched_spans[0]
+
+        if len(full_text) <= target_len:
+            cand = full_text.strip()
+            return cand if (cand and cand in full_text) else full_text
+
+        mid = (m_start + m_end) // 2
+        half = target_len // 2
+        q_lo = max(0, mid - half)
+        q_hi = min(len(full_text), q_lo + target_len)
+        if q_hi == len(full_text):
+            q_lo = max(0, q_hi - target_len)
+        q_lo = min(q_lo, m_start)
+        q_hi = max(q_hi, m_end)
+
+        if q_lo > 0:
+            sp = full_text.find(" ", q_lo, min(m_start, q_lo + 18))
+            if sp != -1:
+                q_lo = sp + 1
+        if q_hi < len(full_text):
+            sp = full_text.rfind(" ", max(m_end, q_hi - 18), q_hi)
+            if sp != -1:
+                q_hi = sp
+
+        cand = full_text[q_lo:q_hi].strip()
+        if cand and cand in full_text:
+            return cand
+        return full_text[m_start:m_end]
+
+    if existing_valid:
+        return clean_existing
+
+    stripped_lead = full_text.lstrip()
+    lead_offset = len(full_text) - len(stripped_lead)
+    raw_slice = full_text[lead_offset : min(len(full_text), lead_offset + target_len)]
+    if lead_offset + target_len < len(full_text):
+        sp = raw_slice.rfind(" ")
+        if sp >= target_len - 25 and sp > 0:
+            raw_slice = raw_slice[:sp]
+    cand = raw_slice.strip()
+    return cand if (cand and cand in full_text) else full_text[: min(target_len, len(full_text))]
+
+
 class ScopedReadOnlyToolbox:
     """Session-scoped read-only tool implementation shared by ReviewConclusionAgent and FastMCP."""
 
-    def __init__(self, primary_report: dict[str, Any], historical_audit: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        primary_report: dict[str, Any],
+        historical_audit: dict[str, Any] | None = None,
+        *,
+        db_path: Path | None = None,
+        readonly_conn: sqlite3.Connection | None = None,
+    ) -> None:
         self.report = primary_report
         self.historical_audit = historical_audit or {}
         self.snapshot_id: str = primary_report["snapshot"]["snapshot_id"]
         self.scopes: dict[str, dict[str, Any]] = primary_report["scopes"]
-        self.metrics: dict[str, dict[str, Any]] = primary_report["metrics"]
-        self.markets: list[dict[str, Any]] = primary_report["markets"]
-        self.evidence_samples: list[dict[str, Any]] = primary_report["evidence_samples"]
+        self.metrics: dict[str, dict[str, Any]] = primary_report.get("metrics", {})
+        self.markets: list[dict[str, Any]] = primary_report.get("markets", [])
+        self.evidence_samples: list[dict[str, Any]] = primary_report.get("evidence_samples", [])
         self.citations_by_id: dict[str, dict[str, Any]] = {
-            c["citation_id"]: c for c in self.evidence_samples
+            c["citation_id"]: c for c in self.evidence_samples if "citation_id" in c
         }
-        sc = primary_report["showcase_citation"]
-        self.citations_by_id[sc["citation_id"]] = sc
+        sc = primary_report.get("showcase_citation")
+        self.showcase_citation: dict[str, Any] | None = sc
+        if sc and "citation_id" in sc:
+            self.citations_by_id[sc["citation_id"]] = sc
+
+        self.evidence_samples_by_record_id: dict[str, dict[str, Any]] = {
+            c["record_id"]: c for c in self.evidence_samples if "record_id" in c
+        }
+        if sc and "record_id" in sc and sc["record_id"] not in self.evidence_samples_by_record_id:
+            self.evidence_samples_by_record_id[sc["record_id"]] = sc
+
+        self._readonly_conn: sqlite3.Connection | None = readonly_conn
+        self._db_path: Path | None = (
+            Path(db_path).resolve()
+            if (db_path is not None and Path(db_path).exists())
+            else None
+        )
+        self._lock = threading.RLock()
+
+    @property
+    def _has_sqlite_ro(self) -> bool:
+        return self._readonly_conn is not None or self._db_path is not None
+
+    @contextmanager
+    def _borrow_ro_conn(self) -> Iterator[sqlite3.Connection]:
+        """Borrow injected read-only connection or open a short-lived thread-safe `?mode=ro` connection."""
+        if self._readonly_conn is not None:
+            with self._lock:
+                yield self._readonly_conn
+            return
+        if self._db_path is None:
+            raise RuntimeError("Read-only SQLite database is not configured")
+        conn = sqlite3.connect(
+            f"file:{self._db_path}?mode=ro",
+            uri=True,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def get_stat(self, metric_id: str, group_by: str | None = None) -> dict[str, Any]:
         """Tool 1: Return integer counts, composition, limitations within locked snapshot (no free SQL)."""
@@ -152,8 +287,9 @@ class ScopedReadOnlyToolbox:
 
         capped_limit = max(1, min(int(limit), 5))
         parsed_version = _norm_version(version)
+        raw_kw_iter = [keywords] if isinstance(keywords, str) else list(keywords or [])
         kw_terms: list[str] = []
-        for raw_kw in (keywords or []):
+        for raw_kw in raw_kw_iter:
             for tok in str(raw_kw).strip().split():
                 vm = _VERSION_TOKEN_RE.match(tok)
                 if vm and not parsed_version:
@@ -161,26 +297,358 @@ class ScopedReadOnlyToolbox:
                 elif tok:
                     kw_terms.append(tok.lower())
 
-        # Filter ALL eligible records BEFORE pagination/limit (G10)
+        if self._has_sqlite_ro:
+            return self._search_evidence_sqlite_ro(
+                scope_id=scope_id,
+                market=market,
+                parsed_version=parsed_version,
+                rating_max=rating_max,
+                kw_terms=kw_terms,
+                capped_limit=capped_limit,
+            )
+
+        return self._search_evidence_static_fallback(
+            scope_id=scope_id,
+            market=market,
+            parsed_version=parsed_version,
+            rating_max=rating_max,
+            kw_terms=kw_terms,
+            capped_limit=capped_limit,
+        )
+
+    def _search_evidence_sqlite_ro(
+        self,
+        *,
+        scope_id: str,
+        market: str | None,
+        parsed_version: str,
+        rating_max: int | None,
+        kw_terms: list[str],
+        capped_limit: int,
+    ) -> dict[str, Any]:
+        """Full eligible-cohort read-only SQLite search (1,461 rows on archive DB, filter-before-limit)."""
+        scope_cfg = self.scopes[scope_id]
+        mq_params = list(scope_cfg.get("member_query_params") or [])
+        if len(mq_params) >= 3:
+            matchup_id, brand_id, source = str(mq_params[0]), str(mq_params[1]), str(mq_params[2])
+        else:
+            matchup_id, brand_id, source = ("capcut_vs_filmora", "filmora", "google_play")
+
+        scope_versions = [str(v) for v in (scope_cfg.get("versions") or [])]
+        all_scope_cfg = self.scopes.get("scope_filmora_all_cohorts", scope_cfg)
+        raw_all_versions = [str(v) for v in (all_scope_cfg.get("versions") or [])]
+        all_cohort_versions = list(dict.fromkeys([*raw_all_versions, *scope_versions]))
+
+        showcase_rid = str((self.showcase_citation or {}).get("record_id") or "")
+        showcase_zh_lower = str((self.showcase_citation or {}).get("ai_translation_zh") or "").lower()
+
+        with self._borrow_ro_conn() as conn:
+            cur = conn.cursor()
+            cur.row_factory = sqlite3.Row
+
+            has_extractions = (
+                cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extractions'"
+                ).fetchone()
+                is not None
+            )
+            if has_extractions:
+                ext_cols = {
+                    str(info[1])
+                    for info in cur.execute("PRAGMA table_info(extractions)").fetchall()
+                }
+                from_join_sql = "FROM records r LEFT JOIN extractions e ON r.record_id = e.record_id"
+                mislabeled_clause = (
+                    "(e.l2_verdict IS NULL OR e.l2_verdict != 'MISLABELED')"
+                    if "l2_verdict" in ext_cols
+                    else ""
+                )
+                summary_expr = "COALESCE(e.summary_zh, '')" if "summary_zh" in ext_cols else "''"
+                ext_selects = [
+                    f"e.{col}" if col in ext_cols else f"NULL AS {col}"
+                    for col in ("category", "sub_issue", "verbatim_quote", "summary_zh", "l1_verified", "l2_verdict")
+                ]
+                select_cols_sql = "r.*, " + ", ".join(ext_selects)
+            else:
+                from_join_sql = "FROM records r"
+                mislabeled_clause = ""
+                summary_expr = "''"
+                select_cols_sql = (
+                    "r.*, NULL AS category, NULL AS sub_issue, NULL AS verbatim_quote, "
+                    "NULL AS summary_zh, NULL AS l1_verified, NULL AS l2_verdict"
+                )
+
+            def _count_versions_pool(vers: list[str]) -> int:
+                if not vers:
+                    return 0
+                ph = ",".join("?" * len(vers))
+                clauses = [
+                    "r.matchup_id = ?",
+                    "r.brand_id = ?",
+                    "r.source = ?",
+                    f"r.version IN ({ph})",
+                    "r.rating BETWEEN 1 AND 5",
+                ]
+                if mislabeled_clause:
+                    clauses.append(mislabeled_clause)
+                cnt_sql = f"SELECT COUNT(*) {from_join_sql} WHERE " + " AND ".join(clauses)
+                row_cnt = cur.execute(cnt_sql, [matchup_id, brand_id, source, *vers]).fetchone()
+                return int(row_cnt[0] or 0) if row_cnt is not None else 0
+
+            corpus_pool_size = _count_versions_pool(all_cohort_versions)
+            scope_pool_size = (
+                corpus_pool_size
+                if scope_versions == all_cohort_versions
+                else _count_versions_pool(scope_versions)
+            )
+
+            if not scope_versions:
+                total_matched = 0
+                raw_rows: list[dict[str, Any]] = []
+            else:
+                ph_scope = ",".join("?" * len(scope_versions))
+                where_clauses = [
+                    "r.matchup_id = ?",
+                    "r.brand_id = ?",
+                    "r.source = ?",
+                    f"r.version IN ({ph_scope})",
+                    "r.rating BETWEEN 1 AND 5",
+                ]
+                if mislabeled_clause:
+                    where_clauses.append(mislabeled_clause)
+                where_params: list[Any] = [matchup_id, brand_id, source, *scope_versions]
+
+                if market and market.strip():
+                    where_clauses.append("UPPER(r.market) = ?")
+                    where_params.append(market.strip().upper())
+
+                if parsed_version:
+                    # Exact version match ONLY: v2.39 / 15.7.5 NEVER matches v2.390 / 15.7.50
+                    where_clauses.append("(r.version = ? OR LOWER(r.version) = ?)")
+                    where_params.extend([parsed_version, f"v{parsed_version.lower()}"])
+
+                if rating_max is not None:
+                    where_clauses.append("r.rating <= ?")
+                    where_params.append(int(rating_max))
+
+                for term in kw_terms:
+                    pat = f"%{_escape_like(term)}%"
+                    where_clauses.append(
+                        f"(LOWER(COALESCE(r.full_text, '')) LIKE ? ESCAPE '\\' "
+                        f"OR LOWER({summary_expr}) LIKE ? ESCAPE '\\' "
+                        f"OR (r.record_id = ? AND LOWER(?) LIKE ? ESCAPE '\\'))"
+                    )
+                    where_params.extend([pat, pat, showcase_rid, showcase_zh_lower, pat])
+
+                where_sql = " AND ".join(where_clauses)
+                cnt_row = cur.execute(
+                    f"SELECT COUNT(*) {from_join_sql} WHERE {where_sql}",
+                    where_params,
+                ).fetchone()
+                total_matched = int(cnt_row[0] or 0) if cnt_row is not None else 0
+
+                order_clauses: list[str] = []
+                orig_priority_params: list[Any] = []
+                if kw_terms:
+                    orig_checks = " OR ".join(
+                        "LOWER(COALESCE(r.full_text, '')) LIKE ? ESCAPE '\\'" for _ in kw_terms
+                    )
+                    order_clauses.append(f"CASE WHEN ({orig_checks}) THEN 1 ELSE 0 END DESC")
+                    orig_priority_params = [f"%{_escape_like(t)}%" for t in kw_terms]
+
+                order_clauses.extend(
+                    [
+                        "CASE WHEN r.record_id = ? THEN 0 ELSE 1 END ASC",
+                        "r.rating ASC",
+                        "r.created_at DESC",
+                        "r.record_id ASC",
+                    ]
+                )
+                order_by_sql = ", ".join(order_clauses)
+
+                select_sql = (
+                    f"SELECT {select_cols_sql} {from_join_sql} "
+                    f"WHERE {where_sql} "
+                    f"ORDER BY {order_by_sql} "
+                    f"LIMIT ?"
+                )
+                raw_rows = [
+                    dict(r)
+                    for r in cur.execute(
+                        select_sql,
+                        [*where_params, *orig_priority_params, showcase_rid, capped_limit],
+                    ).fetchall()
+                ]
+
+        late_versions_set = set(self.scopes.get("scope_filmora_late", {}).get("versions") or [])
+        early_versions_set = set(self.scopes.get("scope_filmora_early", {}).get("versions") or [])
+
+        items_out: list[dict[str, Any]] = []
+        for row_dict in raw_rows:
+            rid = str(row_dict["record_id"])
+            full_text = str(row_dict.get("full_text") or "")
+            is_showcase = bool(self.showcase_citation and rid == self.showcase_citation.get("record_id"))
+            existing_sample = self.evidence_samples_by_record_id.get(rid)
+
+            summary_zh = str(row_dict.get("summary_zh") or "").strip() or None
+            if summary_zh is None and existing_sample is not None:
+                summary_zh = existing_sample.get("ai_summary_zh")
+
+            ai_trans_zh = (
+                self.showcase_citation.get("ai_translation_zh")
+                if (is_showcase and self.showcase_citation)
+                else (existing_sample.get("ai_translation_zh") if existing_sample else None)
+            )
+
+            orig_l = full_text.lower()
+            zh_l = ((ai_trans_zh or "") + " " + (summary_zh or "")).lower()
+            hit_fields: list[str] = []
+            for term in kw_terms:
+                if term in orig_l and "original" not in hit_fields:
+                    hit_fields.append("original")
+                if term in zh_l and "ai_translation_or_summary_zh" not in hit_fields:
+                    hit_fields.append("ai_translation_or_summary_zh")
+            if not hit_fields:
+                hit_fields = ["structured_filter"]
+
+            if is_showcase and self.showcase_citation is not None:
+                cit_dict = dict(self.showcase_citation)
+                if "ai_summary_zh" not in cit_dict:
+                    cit_dict["ai_summary_zh"] = summary_zh
+            else:
+                raw_vq = str(row_dict.get("verbatim_quote") or "").strip() or None
+                if raw_vq is None and existing_sample is not None:
+                    raw_vq = existing_sample.get("verbatim_quote")
+                chosen_quote = _slice_quote_for_row(full_text, raw_vq, kw_terms)
+
+                if (
+                    existing_sample is not None
+                    and existing_sample.get("verbatim_quote") == chosen_quote
+                    and "citation_id" in existing_sample
+                ):
+                    cit_dict = dict(existing_sample)
+                    if cit_dict.get("ai_summary_zh") is None and summary_zh is not None:
+                        cit_dict["ai_summary_zh"] = summary_zh
+                else:
+                    r_ver = str(row_dict.get("version") or "")
+                    if r_ver in late_versions_set:
+                        cohort_tag = "late"
+                        row_scope_id = "scope_filmora_late" if "scope_filmora_late" in self.scopes else scope_id
+                    elif r_ver in early_versions_set:
+                        cohort_tag = "early"
+                        row_scope_id = "scope_filmora_early" if "scope_filmora_early" in self.scopes else scope_id
+                    else:
+                        cohort_tag = (
+                            "late"
+                            if scope_id == "scope_filmora_late"
+                            else ("early" if scope_id == "scope_filmora_early" else "cohort")
+                        )
+                        row_scope_id = (
+                            existing_sample["scope_id"]
+                            if (existing_sample and "scope_id" in existing_sample)
+                            else scope_id
+                        )
+
+                    mkt_val = str(row_dict.get("market") or "US")
+                    public_alias_id = (
+                        str(existing_sample["public_alias_id"])
+                        if (existing_sample and existing_sample.get("public_alias_id"))
+                        else f"case_{cohort_tag}_{mkt_val.lower()}_{sha256_short(rid, 6)}"
+                    )
+                    norm_row = dict(row_dict)
+                    norm_row["full_text"] = full_text
+                    norm_row["verbatim_quote"] = chosen_quote
+                    norm_row["brand_id"] = str(norm_row.get("brand_id") or brand_id)
+                    norm_row["app_name"] = str(norm_row.get("app_name") or "Filmora")
+                    norm_row["source"] = str(norm_row.get("source") or source)
+                    norm_row["market"] = mkt_val
+                    norm_row["lang"] = str(norm_row.get("lang") or "en")
+                    norm_row["extra_json"] = (
+                        norm_row.get("extra_json") if norm_row.get("extra_json") is not None else "{}"
+                    )
+                    norm_row["source_record_id"] = str(norm_row.get("source_record_id") or rid)
+                    norm_row.setdefault("reply_content", None)
+                    norm_row.setdefault("created_at", None)
+                    norm_row.setdefault("rating", None)
+                    norm_row.setdefault("version", None)
+
+                    cit_obj = _row_to_citation(
+                        norm_row,  # type: ignore[arg-type]
+                        scope_id=row_scope_id,
+                        public_alias_id=public_alias_id,
+                        app_name_public="某头部出海视频剪辑应用",
+                        ai_translation_zh=ai_trans_zh,
+                    )
+                    cit_dict = cit_obj.model_dump()
+                    cit_dict["cohort"] = cohort_tag
+                    cit_dict["ai_summary_zh"] = summary_zh
+
+            with self._lock:
+                self.citations_by_id[cit_dict["citation_id"]] = cit_dict
+
+            items_out.append(
+                {
+                    "citation_id": cit_dict["citation_id"],
+                    "public_alias_id": cit_dict["public_alias_id"],
+                    "record_revision": cit_dict["record_revision"],
+                    "market": cit_dict["market"],
+                    "version": cit_dict["version"],
+                    "rating": cit_dict["rating"],
+                    "reply_state": cit_dict["reply_state"],
+                    "hit_fields": hit_fields,
+                    "verbatim_quote": cit_dict["verbatim_quote"][:200],
+                    "ai_translation_zh": cit_dict.get("ai_translation_zh"),
+                    "ai_summary_zh": cit_dict.get("ai_summary_zh"),
+                }
+            )
+
+        return {
+            "ok": True,
+            "snapshot_id": self.snapshot_id,
+            "scope_id": scope_id,
+            "search_domain": "full_eligible_cohort_sqlite_ro",
+            "search_pool_size": corpus_pool_size,
+            "scope_pool_size": scope_pool_size,
+            "total_matched": total_matched,
+            "exact_version_filter": parsed_version or None,
+            "note_zh": "检索结果仅作例证，严禁据前几条推算整体占比。",
+            "items": items_out,
+        }
+
+    def _search_evidence_static_fallback(
+        self,
+        *,
+        scope_id: str,
+        market: str | None,
+        parsed_version: str,
+        rating_max: int | None,
+        kw_terms: list[str],
+        capped_limit: int,
+    ) -> dict[str, Any]:
+        """Graceful DB-less static fallback over in-memory `self.evidence_samples` (exact version & literal terms)."""
+        scope_pool_size = 0
         matched: list[tuple[int, dict[str, Any], list[str]]] = []
+        mkt_norm = market.strip().upper() if (market and market.strip()) else None
+
         for rec in self.evidence_samples:
-            if scope_id != "scope_filmora_all_cohorts" and rec["scope_id"] != scope_id:
+            if scope_id != "scope_filmora_all_cohorts" and rec.get("scope_id") != scope_id:
                 continue
-            if market and str(rec.get("market") or "").upper() != market.upper():
+            scope_pool_size += 1
+
+            if mkt_norm and str(rec.get("market") or "").upper() != mkt_norm:
                 continue
-            if parsed_version and _norm_version(rec.get("version")) != parsed_version:
+            if parsed_version and _norm_version(rec.get("version")).lower() != parsed_version.lower():
                 continue  # Exact version match: v2.39 NEVER matches v2.390!
             if rating_max is not None and (rec.get("rating") is None or int(rec["rating"]) > int(rating_max)):
                 continue
 
-            orig_l = (rec.get("segment_text") or "").lower()
+            orig_l = (rec.get("segment_text") or rec.get("verbatim_quote") or "").lower()
             zh_l = ((rec.get("ai_translation_zh") or "") + " " + (rec.get("ai_summary_zh") or "")).lower()
 
             hit_fields: list[str] = []
             all_hit = True
             for term in kw_terms:
-                # Escape LIKE-style wildcards mentally; substring match is exact literal
-                _ = _escape_like(term)
+                # Literal substring check (`%` and `_` are treated literally, never as SQL wildcards)
                 in_orig = term in orig_l
                 in_zh = term in zh_l
                 if not (in_orig or in_zh):
@@ -205,7 +673,9 @@ class ScopedReadOnlyToolbox:
             "ok": True,
             "snapshot_id": self.snapshot_id,
             "scope_id": scope_id,
-            "search_domain": "approved_cohort_samples_only",
+            "search_domain": "static_showcase_pool_fallback",
+            "search_pool_size": len(self.evidence_samples),
+            "scope_pool_size": scope_pool_size,
             "total_matched": total_matched,
             "exact_version_filter": parsed_version or None,
             "note_zh": "检索结果仅作例证，严禁据前几条推算整体占比。",
@@ -234,7 +704,8 @@ class ScopedReadOnlyToolbox:
         candidate_text: str | None = None,
     ) -> dict[str, Any]:
         """Tool 3: Verify citation pointer & revision without leaking unauthorized neighboring text (D13 / G14)."""
-        cit = self.citations_by_id.get(citation_id)
+        with self._lock:
+            cit = self.citations_by_id.get(citation_id)
         if cit is None:
             return {
                 "ok": False,
@@ -392,10 +863,15 @@ class ReviewConclusionAgent:
                 )
                 try:
                     resp = self.live_port.call_json(system=sys_prompt, user=user_msg, budget=budget)
-                    obj = resp.parsed_json if isinstance(resp.parsed_json, dict) else {}
                 except Exception:
                     guardrails.append("live_model_timeout_or_error")
                     break
+
+                if resp.finish_reason == "length" or resp.error is not None:
+                    guardrails.append("live_model_truncated_or_error")
+                    break
+
+                obj = resp.parsed_json if isinstance(resp.parsed_json, dict) else {}
 
                 if allow_tools and obj.get("action") == "tool" and obj.get("tool"):
                     tname = str(obj["tool"])

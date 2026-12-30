@@ -16,6 +16,8 @@ engine/data/l2_in/
 engine/data/l2_out/
 engine/data/runs/
 engine/data/private/
+engine/eval/blind_sheets/
+engine/eval/*.csv
 engine/eval/*.jsonl
 !engine/eval/v3_preregistration.json
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from shipdiff.v3.contracts import (
     ReplyState,
     Scope,
     Snapshot,
+    TranslationSource,
     sha256_short,
 )
 from shipdiff.v3.verifier_v3 import build_centered_segment, check_translation_conservation
@@ -30,6 +32,7 @@ DEFAULT_PREREG = PROJECT_ROOT / "engine" / "eval" / "v3_preregistration.json"
 SHOWCASE_TRANSLATION_ZH = (
     "我已经购买了付费订阅并且已经登录账号，但在导出项目时仍然被要求升级，不让继续导出。"
 )
+SHOWCASE_TRANSLATION_SOURCE: TranslationSource = "human_verified_translation"
 
 
 def open_readonly_db(db_path: Path = DEFAULT_ARCHIVE_DB) -> sqlite3.Connection:
@@ -96,6 +99,7 @@ def _row_to_citation(
     public_alias_id: str,
     app_name_public: str,
     ai_translation_zh: str | None = None,
+    translation_source: TranslationSource | None = None,
 ) -> CitationV3:
     full_text = str(row["full_text"] or "")
     quote = str(row["verbatim_quote"] or "").strip() if "verbatim_quote" in row.keys() and row["verbatim_quote"] else full_text[:140]
@@ -108,6 +112,10 @@ def _row_to_citation(
         quote,
         ai_translation_zh,
         source_lang=lang,
+    )
+    verified_translation = ai_translation_zh if (ai_translation_zh and t_status == "verified_ai") else None
+    resolved_translation_source: TranslationSource = (
+        (translation_source or "ai_generated") if verified_translation is not None else "none"
     )
     extra = json.loads(row["extra_json"]) if row["extra_json"] else {}
     src = str(row["source"])
@@ -151,8 +159,9 @@ def _row_to_citation(
         occurrence_index=seg.occurrence_index,
         context_before=seg.context_before,
         context_after=seg.context_after,
-        ai_translation_zh=ai_translation_zh if t_status == "verified_ai" else None,
+        ai_translation_zh=verified_translation,
         translation_status=t_status,
+        translation_source=resolved_translation_source,
         translation_flags=t_flags,
         category=row["category"] if "category" in row.keys() else None,
         sub_issue=row["sub_issue"] if "sub_issue" in row.keys() else None,
@@ -174,6 +183,15 @@ def compute_filmora_primary_story(
     prereg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute the frozen Filmora version-cohort story (G01, G04, G12) with executable SQL."""
+    t0 = time.perf_counter()
+    stage_compute_ms: list[int] = []
+
+    def _mark_stage(force_zero: bool = False) -> None:
+        ms = 0 if force_zero else max(0, round((time.perf_counter() - t0) * 1000))
+        if stage_compute_ms:
+            ms = max(stage_compute_ms[-1], ms)
+        stage_compute_ms.append(ms)
+
     cfg = (prereg or load_preregistration())["primary_story"]
     early_v: list[str] = list(cfg["early_versions"])
     late_v: list[str] = list(cfg["late_versions"])
@@ -207,6 +225,7 @@ def compute_filmora_primary_story(
         report_revision="rev_v3_1",
         cutoff_utc="2026-12-30T10:30:00Z",
     )
+    _mark_stage(force_zero=True)
 
     def _cohort_sql(v_ph: str, market_clause: str = "") -> str:
         return (
@@ -349,6 +368,7 @@ def compute_filmora_primary_story(
         "Google Play 历史快照，1–5★ 有效评分，仅含 ≥20 条版本的后 13 个版本",
         "Google Play snapshot, valid 1–5★ ratings, latest 13 versions with >=20 reviews",
     )
+    _mark_stage()
 
     markets_breakdown: list[dict[str, Any]] = []
     sum_ek = sum_en = sum_lk = sum_ln = 0
@@ -424,10 +444,12 @@ def compute_filmora_primary_story(
     # G01 exact additivity check
     assert (sum_ek, sum_en) == (early_k, early_n)
     assert (sum_lk, sum_ln) == (late_k, late_n)
+    _mark_stage()
 
     # Exact unrounded delta, rounded only at display
     raw_delta_pp = (late_k / late_n - early_k / early_n) * 100.0
     delta_pp_display = round(raw_delta_pp, 1)
+    _mark_stage()
 
     # Showcase late-cohort record 79e0c7d4
     sc_row = conn.execute(
@@ -447,6 +469,7 @@ def compute_filmora_primary_story(
         public_alias_id="case_late_us_01",
         app_name_public="某头部出海视频剪辑应用",
         ai_translation_zh=SHOWCASE_TRANSLATION_ZH,
+        translation_source=SHOWCASE_TRANSLATION_SOURCE,
     )
 
     # Additional late-cohort & early-cohort verified samples for evidence drawer/search (all strictly inside cohort!)
@@ -485,6 +508,7 @@ def compute_filmora_primary_story(
         entry["cohort"] = cohort_tag
         entry["ai_summary_zh"] = sr["summary_zh"] if sr["summary_zh"] else None
         evidence_samples.append(entry)
+    _mark_stage()
 
     # Deterministic typed Claims (D9: zero free-typed AI numbers!)
     claims = [
@@ -623,6 +647,7 @@ def compute_filmora_primary_story(
         "showcase_citation": showcase_citation.model_dump(),
         "evidence_samples": evidence_samples,
         "redesign_card": redesign_card,
+        "stage_compute_ms": [*stage_compute_ms, max(stage_compute_ms[-1], round((time.perf_counter() - t0) * 1000))],
     }
 
 

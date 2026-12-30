@@ -17,11 +17,12 @@ DecisionKind = Literal["classified", "abstain", "disputed", "technical_failure"]
 RatingTextMismatch = Literal["none", "praise_in_low", "complaint_in_high"]
 RunMode = Literal["history_recompute", "fresh_inference", "live_fetch"]
 PlayMode = Literal["live", "replay"]
-InputOrigin = Literal["captured", "cached", "imported"]
+InputOrigin = Literal["captured", "cached", "imported", "history_recompute", "fresh_inference", "live_fetch"]
 Visibility = Literal["private", "local_interview", "public_safe"]
 ComparisonKind = Literal["descriptive_rate", "cohort_diff", "market_split", "reply_visibility", "insufficient"]
 SupportStatus = Literal["supported", "narrow_scope", "insufficient_retract", "unverified"]
 TranslationStatus = Literal["verified_ai", "unverified_fallback", "not_needed", "stale_invalidated"]
+TranslationSource = Literal["human_verified_translation", "ai_generated", "none"]
 
 BUSINESS_CATEGORIES_V3: tuple[str, ...] = (
     "connectivity_hardware",
@@ -199,9 +200,18 @@ class PredictionV3(BaseModel):
     verbatim_quote: str | None = None
     quote_zh: str | None = None
     translation_status: TranslationStatus = "not_needed"
+    translation_source: TranslationSource = "none"
+    first_pass_l1_verified: bool | None = None
     l1_verified: bool = False
     l1_error: str | None = None
-    audit_status: Literal["not_audited", "supported", "disputed", "mislabeled", "unavailable"] = "not_audited"
+    audit_status: Literal[
+        "not_audited",
+        "supported",
+        "disputed",
+        "mislabeled",
+        "unavailable",
+        "second_model_unavailable",
+    ] = "not_audited"
     confidence: float | None = None
     latency_ms: int = 0
     tokens_in: int = 0
@@ -259,6 +269,7 @@ class CitationV3(BaseModel):
     context_after: str = ""
     ai_translation_zh: str | None = None
     translation_status: TranslationStatus = "not_needed"
+    translation_source: TranslationSource = "none"
     translation_flags: list[str] = Field(default_factory=list)
     category: str | None = None
     sub_issue: str | None = None
@@ -307,5 +318,8 @@ class PublicManifestV3(BaseModel):
     cutoff_utc: str
     real_duration_ms: int
     replay_duration_ms: int
+    measured_compute_ms: int = 0
+    measured_story_compute_ms: int = 0
+    choreographed_replay_duration_ms: int = 35000
     allowed_features: list[str]
     files: dict[str, dict[str, Any]]

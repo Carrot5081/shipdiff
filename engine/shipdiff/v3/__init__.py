@@ -5,6 +5,8 @@ __all__ = [
     "verifier_v3",
     "stats_engine",
     "model_port",
+    "audit_v3",
+    "eval_v3",
     "tools_and_agent",
     "exporter",
     "mcp_server",

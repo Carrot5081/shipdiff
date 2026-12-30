@@ -40,7 +40,7 @@ def create_mcp_server(db_path: Path = DEFAULT_ARCHIVE_DB) -> tuple[MCPServer, Sc
     finally:
         conn.close()
 
-    toolbox = ScopedReadOnlyToolbox(report)
+    toolbox = ScopedReadOnlyToolbox(report, db_path=db_path)
     server = MCPServer("shipdiff-v3-evidence")
 
     @server.tool(
