@@ -270,6 +270,7 @@ class CitationV3(BaseModel):
     ai_translation_zh: str | None = None
     translation_status: TranslationStatus = "not_needed"
     translation_source: TranslationSource = "none"
+    translation_provenance: str = "none"
     translation_flags: list[str] = Field(default_factory=list)
     category: str | None = None
     sub_issue: str | None = None

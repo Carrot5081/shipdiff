@@ -7,6 +7,8 @@ __all__ = [
     "model_port",
     "audit_v3",
     "eval_v3",
+    "gates_reporter",
+    "live_server",
     "tools_and_agent",
     "exporter",
     "mcp_server",

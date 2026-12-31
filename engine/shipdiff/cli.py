@@ -450,6 +450,40 @@ def cmd_mcp_v3() -> None:
     mcp_main()
 
 
+@app.command("export-gates-report-v3")
+def cmd_export_gates_report_v3(
+    out_dir: Path = typer.Option(PROJECT_ROOT / "web" / "public-v3" / "data-v3", "--out-dir"),
+) -> None:
+    """Execute real pytest suite and export measured gates_report.<sha10>.json into V3 bundle."""
+    from shipdiff.v3.gates_reporter import run_and_export_gates_report_v3
+
+    res = run_and_export_gates_report_v3(out_dir=out_dir)
+    summary = {k: v for k, v in res.items() if k != "cases"}
+    summary["cases_count"] = len(res.get("cases") or [])
+    _echo_json(summary)
+    if not res.get("all_passed"):
+        raise typer.Exit(code=1)
+
+
+@app.command("serve-v3")
+def cmd_serve_v3(
+    host: str = typer.Option("127.0.0.1", "--host", help="Loopback host ONLY (127.0.0.1 / localhost / ::1)"),
+    port: int = typer.Option(8787, "--port", help="Local port for ShipDiff V3 live demo HTTP/SSE server"),
+) -> None:
+    """Launch local loopback-only ShipDiff V3 Live Demo HTTP/SSE server."""
+    normalized_host = host.strip().lower()
+    if normalized_host not in ("127.0.0.1", "localhost", "::1"):
+        raise typer.BadParameter(
+            f"ShipDiff live server is strictly restricted to loopback 127.0.0.1 (got {host!r})."
+        )
+    from shipdiff.v3.live_server import run_live_server
+
+    try:
+        run_live_server(host=host.strip(), port=port)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("doctor-v3")
 def cmd_doctor_v3(db_path: Path = typer.Option(db.DEFAULT_DB_PATH, "--db")) -> None:
     """Pre-demo health check for snapshot integrity, keys, and offline readiness."""

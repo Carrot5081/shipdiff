@@ -1030,9 +1030,10 @@ def test_task4_measured_timing_translation_source_and_public_safe_penetration(tm
     for p in sorted(public_dir.rglob("*")):
         if not p.is_file() or p.name == primary_fname:
             continue
-        txt = p.read_text(encoding="utf-8")
+        raw_bytes = p.read_bytes()  # includes binary sql_projection.<sha10>.sqlite
+        txt = raw_bytes.decode("utf-8", errors="ignore")
         for m in all_14_markers:
-            assert m not in txt, f"{p.name} leaked forbidden marker {m!r}"
+            assert m not in txt and m.encode("utf-8") not in raw_bytes, f"{p.name} leaked forbidden marker {m!r}"
 
     # Inside primary_report.*.json, user-authored review verbatim text is immutable for UTF-16 anchor integrity,
     # while ALL structured/metadata/rendered fields must have ZERO of all 14 markers (including Filmora & CapCut)!
@@ -1584,3 +1585,721 @@ def test_task6_full_1461_sqlite_ro_search_row_225_exact_version_and_wildcard_esc
         assert vq_225["status"] == "match"
     finally:
         ro_synth_conn.close()
+
+
+# =====================================================================================
+# Phase 2 · Block A (B1–B11 static bundle assets) & Block B (loopback live server)
+# =====================================================================================
+
+_PHASE2_PRIVATE_RAW_MARKERS = [
+    "gplay:",
+    "apple:",
+    "79e0c7d4",
+    "com.wondershare.filmorago",
+    "com.arashivision.insta360akiko",
+    "wink_benchmark",
+    "SYN-TKT-",
+]
+_ISO_WEEK_RE = r"^\d{4}-W\d{2}$"
+_ISO_DAY_RE = r"^\d{4}-\d{2}-\d{2}$"
+
+
+@pytest.fixture(scope="module")
+def phase2_bundles(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """Export BOTH local_interview & public_safe bundles ONCE per module into pytest tmp dirs (never web/public-v3!)."""
+    if not ARCHIVE_EXISTS:
+        pytest.skip("Archive SQLite required")
+    base = tmp_path_factory.mktemp("phase2_bundles")
+    out: dict = {}
+    for vis in ("local_interview", "public_safe"):
+        bdir = base / vis
+        manifest = export_v3_bundle(out_dir=bdir, visibility=vis)  # type: ignore[arg-type]
+
+        def _load(name: str, _bdir: Path = bdir, _m: dict = manifest):
+            return json.loads((_bdir / _m["files"][name]["file"]).read_text(encoding="utf-8"))
+
+        out[vis] = {"dir": bdir, "manifest": manifest, "load": _load}
+    return out
+
+
+def test_phase2_b1_b2_cohort_atoms_and_capture_windows(phase2_bundles: dict):
+    """B1 + B2: 3,339 text-free cohort atoms (week-coarsened in public_safe) & US/DE/JP capture window mismatch."""
+    import re
+
+    for vis in ("local_interview", "public_safe"):
+        b = phase2_bundles[vis]
+        for required in ("cohort_atoms", "capture_windows", "sql_projection", "mcp_transcript", "tool_golden_cases",
+                         "card_flight_samples", "corpus_stats", "gates_report"):
+            assert required in b["manifest"]["files"], f"{vis} manifest missing {required}"
+
+        ca = b["load"]("cohort_atoms")
+        counts = ca["counts"]
+        assert ca["total"] == counts["total"] == len(ca["atoms"]) == 3339
+        assert counts["early"] == 380 and counts["late"] == 1081 and counts["excluded"] == 1878
+        assert counts["no_version"] + counts["outside_cohort_list"] == 1878
+        tally = {"early": 0, "late": 0, "excluded": 0}
+        reasons = {"no_version": 0, "outside_cohort_list": 0}
+        aids = set()
+        allowed_atom_keys = {"aid", "cohort", "exclusion_reason", "market", "version", "rating", "created_day",
+                             "has_reply", "citation_id"}
+        for atom in ca["atoms"]:
+            assert set(atom.keys()) <= allowed_atom_keys, f"Unexpected atom keys {set(atom.keys()) - allowed_atom_keys}"
+            assert re.fullmatch(r"[0-9a-f]{12}", atom["aid"])
+            aids.add(atom["aid"])
+            tally[atom["cohort"]] += 1
+            if atom["cohort"] == "excluded":
+                reasons[atom["exclusion_reason"]] += 1
+            else:
+                assert atom["exclusion_reason"] is None
+            assert isinstance(atom["has_reply"], bool)
+            if atom["created_day"] is not None:
+                pat = _ISO_WEEK_RE if vis == "public_safe" else _ISO_DAY_RE
+                assert re.fullmatch(pat, atom["created_day"]), f"{vis} created_day {atom['created_day']!r}"
+        assert len(aids) == 3339
+        assert tally == {"early": 380, "late": 1081, "excluded": 1878}
+        assert reasons == {"no_version": counts["no_version"], "outside_cohort_list": counts["outside_cohort_list"]}
+        assert ca["date_granularity"] == ("iso_week" if vis == "public_safe" else "day")
+
+        raw_atoms_text = (b["dir"] / b["manifest"]["files"]["cohort_atoms"]["file"]).read_text(encoding="utf-8")
+        for forbidden in ("full_text", "verbatim_quote", "segment_text", "record_id", "gplay:", "apple:"):
+            assert forbidden not in raw_atoms_text, f"{vis} cohort_atoms leaked {forbidden!r}"
+
+        cw = b["load"]("capture_windows")
+        assert cw["limitation_code"] == "capture_window_mismatch"
+        by_mkt = cw["by_market"]
+        assert by_mkt["US"]["fetched_count"] == 1592 and by_mkt["US"]["lookback_days"] < 180
+        assert by_mkt["DE"]["fetched_count"] == 995 and by_mkt["DE"]["lookback_days"] > 365
+        assert by_mkt["JP"]["fetched_count"] == 752 and by_mkt["JP"]["lookback_days"] > 1800
+        assert by_mkt["JP"]["stopped_reason"] == "empty_batch"
+        for mkt, win in by_mkt.items():
+            assert win["early_n"] + win["late_n"] + win["excluded_n"] == win["fetched_count"]
+        assert sum(w["fetched_count"] for w in cw["windows"]) == 3339
+        assert sum(w["early_n"] for w in cw["windows"]) == 380
+        assert sum(w["late_n"] for w in cw["windows"]) == 1081
+        if vis == "public_safe":
+            for win in cw["windows"]:
+                assert "filmora" not in win["target"].lower()
+                assert re.fullmatch(_ISO_WEEK_RE, win["earliest_created_at"])
+                assert re.fullmatch(_ISO_WEEK_RE, win["latest_created_at"])
+        else:
+            assert by_mkt["US"]["target"].startswith("Filmora:")
+
+        primary = b["load"]("primary_report")
+        assert "capture_window_mismatch" in primary["claims"][0]["limitation_codes"]
+
+
+def test_phase2_b4_sql_projection_text_free_and_exact_parity(phase2_bundles: dict):
+    """B4: Text-free / raw-ID-free sql_projection.sqlite reproduces EVERY Metric + historical_audit SQL (k, n) exactly."""
+    import re
+    import sqlite3
+
+    archive_conn = open_readonly_db()
+    try:
+        archive_story = compute_filmora_primary_story(archive_conn)
+        archive_audit = compute_historical_audit_cases(archive_conn)
+    finally:
+        archive_conn.close()
+
+    for vis in ("local_interview", "public_safe"):
+        b = phase2_bundles[vis]
+        entry = b["manifest"]["files"]["sql_projection"]
+        sp_path = b["dir"] / entry["file"]
+        assert sp_path.exists() and sp_path.suffix == ".sqlite"
+        raw = sp_path.read_bytes()
+        assert len(raw) == entry["bytes"]
+        assert raw.startswith(b"SQLite format 3\x00")
+        markers = [m for m in _PHASE2_PRIVATE_RAW_MARKERS if m != "wink_benchmark"]  # local keeps real brand slugs
+        if vis == "public_safe":
+            markers += ["wink_benchmark", "filmora", "capcut", "insta360", "capcut_vs_filmora", "dji_vs_insta360"]
+        for m in markers:
+            assert m.encode("utf-8") not in raw, f"{vis} sql_projection raw bytes leaked {m!r}"
+
+        primary = b["load"]("primary_report")
+        audit = b["load"]("historical_audit")
+        pconn = sqlite3.connect(f"file:{sp_path.resolve()}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in pconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert tables == {"records"}
+            cols = {r[1] for r in pconn.execute("PRAGMA table_info(records)")}
+            assert cols.isdisjoint({"full_text", "body", "title", "author_hash", "extra_json", "source_record_id"})
+            assert {"record_id", "has_reply", "reply_content"} <= cols
+            assert {r[0] for r in pconn.execute("SELECT DISTINCT reply_content FROM records")} <= {None, "1"}
+            assert {r[0] for r in pconn.execute("SELECT DISTINCT has_reply FROM records")} <= {0, 1}
+            assert pconn.execute(
+                "SELECT COUNT(*) FROM records WHERE (has_reply = 1) != (reply_content IS NOT NULL)"
+            ).fetchone()[0] == 0
+            for (rid,) in pconn.execute("SELECT record_id FROM records"):
+                assert re.fullmatch(r"[0-9a-f]{12}", rid), f"raw id leaked: {rid!r}"
+
+            # Re-execute EVERY Metric SQL in primary_report with exported params -> exact (k, n) parity with archive
+            assert set(primary["metrics"].keys()) == set(archive_story["metrics"].keys())
+            for mid, m in primary["metrics"].items():
+                assert m["copyable"] is True and m["sql_executable"] is True
+                k, n = execute_metric_sql(pconn, m["sql_query"], m["sql_params"])
+                assert (k, n) == (m["k"], m["n"]) == (archive_story["metrics"][mid]["k"], archive_story["metrics"][mid]["n"]), (
+                    f"{vis} metric {mid} parity mismatch"
+                )
+                if vis == "public_safe":
+                    for p in m["sql_params"]:
+                        assert p not in ("filmora", "capcut", "capcut_vs_filmora", "wink_benchmark")
+
+            cf = audit["capcut_vs_filmora"]
+            cf_k, _ = execute_metric_sql(pconn, cf["sql_query"], cf["sql_params"])
+            assert cf_k == cf["primary_unreplied_low_star"] == archive_audit["capcut_vs_filmora"]["primary_unreplied_low_star"] == 1756
+
+            dji = audit["dji_vs_insta360"]
+            dji_k, dji_n = execute_metric_sql(pconn, dji["sql_query"], dji["sql_params"])
+            assert (dji_k, dji_n) == (dji["insta360_play_unreplied_low_total"], dji["insta360_play_total"])
+            assert dji_k == 132
+
+            # Scope member queries reproduce exact cohort membership counts
+            agg = primary["aggregate"]
+            expected_scope_counts = {
+                "scope_filmora_early": agg["early"]["n"],
+                "scope_filmora_late": agg["late"]["n"],
+                "scope_filmora_all_cohorts": agg["in_cohort_total"],
+            }
+            for sid, exp_n in expected_scope_counts.items():
+                sc = primary["scopes"][sid]
+                assert len(pconn.execute(sc["member_query_sql"], sc["member_query_params"]).fetchall()) == exp_n
+        finally:
+            pconn.close()
+
+
+def test_phase2_b5_review_presets_mcp_transcript_and_tool_golden_parity(phase2_bundles: dict):
+    """B5 + R6: Enriched preset traces (DE counter-example), real MCP JSON-RPC transcript, and golden-case toolbox parity."""
+    for vis in ("local_interview", "public_safe"):
+        b = phase2_bundles[vis]
+        primary = b["load"]("primary_report")
+        presets = b["load"]("review_presets")
+        known_cids = {primary["showcase_citation"]["citation_id"], *(c["citation_id"] for c in primary["evidence_samples"])}
+        by_id = {p["id"]: p for p in presets}
+        assert {"q_update_better", "q_export_pain", "q_de_counter", "q_cross_case"} <= set(by_id)
+
+        # R6: Preset 1 step 2 searches DE counter-examples, NOT US export paywall
+        p1 = by_id["q_update_better"]
+        step2 = p1["trace"][1]
+        assert step2["tool"] == "search_evidence"
+        assert step2["args"]["market"] == "DE"
+        assert "keywords" not in step2["args"]
+        assert p1["verdict"] == "insufficient_retract"
+        assert by_id["q_export_pain"]["trace"][1]["args"]["market"] == "US"
+        assert by_id["q_export_pain"]["trace"][1]["args"]["version"] == "15.7.50"
+        assert by_id["q_cross_case"]["verdict"] == "insufficient_retract"
+
+        for preset in presets:
+            assert preset["tool_calls_used"] <= 4
+            for cid in preset["verified_citation_ids"]:
+                assert cid in known_cids, f"{vis} preset {preset['id']} unresolvable citation {cid}"
+            prev_calls = 0
+            for step in preset["trace"]:
+                assert isinstance(step["tool_result"], dict) and step["tool_result"] == step["result"]
+                assert isinstance(step["duration_us"], int) and step["duration_us"] >= 1
+                ba = step["budget_after"]
+                for key in ("turns_used", "max_turns", "tool_calls_used", "max_tool_calls", "remaining_tool_calls",
+                            "elapsed_ms", "max_wall_seconds"):
+                    assert key in ba
+                assert ba["max_tool_calls"] == 4 and ba["max_turns"] == 3
+                assert ba["remaining_tool_calls"] == ba["max_tool_calls"] - ba["tool_calls_used"]
+                assert ba["tool_calls_used"] >= prev_calls
+                prev_calls = ba["tool_calls_used"]
+        assert by_id["q_update_better"]["verified_citation_ids"], "Preset 1 must verify at least one DE pointer"
+
+        # MCP transcript: 3 strict read-only tools + paired JSON-RPC 2.0 roundtrips incl. match & stale reject
+        mt = b["load"]("mcp_transcript")
+        assert sorted(t["name"] for t in mt["tools"]) == ["get_stat", "search_evidence", "verify_quote"]
+        for t in mt["tools"]:
+            assert t["annotations"] == {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            }
+            assert isinstance(t.get("inputSchema"), dict)
+        labels = [r["label"] for r in mt["roundtrips"]]
+        assert labels == [
+            "initialize",
+            "tools/list",
+            "tools/call:get_stat",
+            "tools/call:search_evidence",
+            "tools/call:verify_quote:match",
+            "tools/call:verify_quote:stale",
+        ]
+        for rt in mt["roundtrips"]:
+            assert rt["request"]["jsonrpc"] == "2.0" and rt["response"]["jsonrpc"] == "2.0"
+            assert rt["request"]["id"] == rt["response"]["id"]
+        se_out = mt["roundtrips"][3]["parsed_tool_output"]
+        assert se_out["ok"] is True and se_out["search_pool_size"] == 1461
+        assert mt["roundtrips"][4]["parsed_tool_output"]["status"] == "match"
+        assert mt["roundtrips"][5]["parsed_tool_output"]["status"] == "stale"
+        assert len(mt["messages"]) >= 2 * len(mt["roundtrips"])
+
+        # Tool golden cases replay bit-for-bit against a live ScopedReadOnlyToolbox over the exported primary_report
+        tg = b["load"]("tool_golden_cases")
+        assert tg["case_count"] == len(tg["cases"]) >= 8
+        assert tg["snapshot_id"] == primary["snapshot"]["snapshot_id"]
+        live_tb = ScopedReadOnlyToolbox(primary, b["load"]("historical_audit"))
+        from shipdiff.v3.verifier_v3 import detect_prompt_injection
+
+        for case in tg["cases"]:
+            args = dict(case["args"])
+            if case["tool"] == "get_stat":
+                actual = live_tb.get_stat(args["metric_id"], args.get("group_by"))
+            elif case["tool"] == "search_evidence":
+                scope_id = args.pop("scope_id")
+                actual = live_tb.search_evidence(scope_id, **args)
+            elif case["tool"] == "verify_quote":
+                actual = live_tb.verify_quote(args["citation_id"], args["revision"], args.get("candidate_text"))
+            elif case["tool"] == "detect_prompt_injection":
+                actual = {"injection_detected": detect_prompt_injection(args["text"])}
+            else:
+                pytest.fail(f"Unknown golden tool {case['tool']}")
+            assert json.loads(json.dumps(actual, ensure_ascii=False)) == case["expected_result"], (
+                f"{vis} golden case {case['id']} diverged from live toolbox"
+            )
+        golden_by_id = {c["id"]: c for c in tg["cases"]}
+        assert golden_by_id["golden_04_search_exact_version_miss"]["expected_result"]["total_matched"] == 0
+        assert golden_by_id["golden_05_search_exact_version_hit"]["expected_result"]["total_matched"] >= 1
+        assert golden_by_id["golden_08_verify_quote_match"]["expected_result"]["status"] == "match"
+        assert golden_by_id["golden_09_verify_quote_stale_revision"]["expected_result"]["status"] == "stale"
+        assert golden_by_id["golden_10_verify_quote_candidate_mismatch"]["expected_result"]["status"] == "mismatch"
+        assert golden_by_id["golden_11_verify_quote_unavailable"]["expected_result"]["status"] == "unavailable"
+        assert golden_by_id["golden_12_detect_prompt_injection_positive"]["expected_result"]["injection_detected"] is True
+        assert golden_by_id["golden_13_detect_prompt_injection_negative"]["expected_result"]["injection_detected"] is False
+
+
+def test_phase2_b6_b7_b8_b9_b11_samples_fixlog_corpus_and_gates_honesty(phase2_bundles: dict, tmp_path: Path):
+    """B6 stratified samples & card flights, B8 provenance, B9 numeric breakdown, B11 corpus stats, B7 unrun gate honesty."""
+    import re
+
+    from shipdiff.v3 import gates_reporter
+
+    for vis in ("local_interview", "public_safe"):
+        b = phase2_bundles[vis]
+        primary = b["load"]("primary_report")
+
+        # B6 stratified evidence_samples with genuine 3★ and 4–5★ examples + documented sampling rule
+        rule = primary["sampling_rule"]
+        assert rule == primary["evidence_sampling_rule"]
+        assert rule["method"] == "stratified_fixed_seed" and rule["seed"] == 20261231
+        assert rule["strata_axes"] == ["cohort", "market", "rating_bucket"]
+        assert rule["actual_total"] == len(primary["evidence_samples"])
+        ratings = [s["rating"] for s in primary["evidence_samples"]]
+        assert sum(1 for r in ratings if r == 3) >= 5
+        assert sum(1 for r in ratings if r in (4, 5)) >= 10
+        assert sum(1 for r in ratings if r in (1, 2)) >= 10
+        assert rule["by_rating_bucket"]["3_mid"] == sum(1 for r in ratings if r == 3)
+        assert primary["showcase_citation"]["citation_id"] in {s["citation_id"] for s in primary["evidence_samples"]}
+        for s in primary["evidence_samples"]:
+            assert slice_utf16(s["segment_text"], s["local_utf16_start"], s["local_utf16_end"]) == s["verbatim_quote"]
+
+        # B8 translation provenance honesty
+        sc = primary["showcase_citation"]
+        assert sc["translation_provenance"] == "preset_human"
+        assert sc["translation_source"] == "human_verified_translation"
+        for s in primary["evidence_samples"]:
+            if s["citation_id"] != sc["citation_id"] and not s.get("ai_translation_zh"):
+                assert s["translation_provenance"] == "none"
+
+        # B6 card flight samples across 3 platforms (week-coarsened + scrubbed in public_safe)
+        cf = b["load"]("card_flight_samples")
+        assert cf["total"] == len(cf["cards"]) >= 30
+        assert {c["platform"] for c in cf["cards"]} == {"google_play", "apple_rss", "github_api"}
+        for c in cf["cards"]:
+            assert len(c["excerpt"]) <= 120
+            assert "record_id" not in c and re.fullmatch(r"[0-9a-f]{12}", c["aid"])
+            if c["created_day"] is not None:
+                assert re.fullmatch(_ISO_WEEK_RE if vis == "public_safe" else _ISO_DAY_RE, c["created_day"])
+            if vis == "public_safe":
+                low = c["excerpt"].lower()
+                for brand in ("filmora", "capcut", "insta360", "dji", "anker", "ecoflow", "wink"):
+                    assert not re.search(rf"\b{brand}\b", low), f"card excerpt leaked brand {brand!r}"
+        assert cf["date_granularity"] == ("iso_week" if vis == "public_safe" else "day")
+
+        # B9 structured honest_fix_log numeric breakdown sums
+        audit = b["load"]("historical_audit")
+        fix_by_id = {f["id"]: f["numeric_breakdown"] for f in audit["honest_fix_log"]}
+        for fid, nb in fix_by_id.items():
+            assert sum(p["n"] for p in nb["parts"]) == nb["before"], f"{fid} parts do not sum to before"
+            for p in nb["parts"]:
+                assert p["label_zh"] and p["label_en"]
+        assert fix_by_id["FIX-03"]["before"] == 1887 and [p["n"] for p in fix_by_id["FIX-03"]["parts"]] == [1756, 131]
+        assert fix_by_id["FIX-03"]["after"] == 1756
+        assert fix_by_id["FIX-02"]["before"] == 874 and [p["n"] for p in fix_by_id["FIX-02"]["parts"]] == [607, 252, 15]
+        assert fix_by_id["FIX-01"]["before"] == 3339 and [p["n"] for p in fix_by_id["FIX-01"]["parts"]] == [380, 1081, 1878]
+        assert 42 in [p["n"] for p in fix_by_id["FIX-05"]["parts"]]
+        if vis == "public_safe":
+            nb_text = json.dumps(fix_by_id, ensure_ascii=False)
+            for brand in ("Filmora", "CapCut", "Wink", "Insta360", "DJI", "Anker", "EcoFlow"):
+                assert brand not in nb_text
+
+        # B11 count-only corpus stats
+        cs = b["load"]("corpus_stats")
+        assert cs["public_non_byod_records"] + cs["synthetic_byod_demo_records"] == cs["total_archive_records"]
+        assert cs["total_archive_records"] == 25045
+        assert cs["extractions_total"] == 5100
+        assert cs["l2_verdict_breakdown"] == {"SUPPORTED": 746, "MISLABELED": 42, "OVER_INFERRED": 34, "AMBIGUOUS_ABSTAIN": 4}
+        assert sum(cs["l2_verdict_breakdown"].values()) == cs["l2_audited_total"] == 826
+        assert "byod_csv" not in cs["public_by_source"]
+        cs_text = json.dumps(cs, ensure_ascii=False)
+        assert "full_text" not in cs_text and "gplay:" not in cs_text
+
+        # B7 gates_report: unrun build exported honestly (zero synthetic green lights)
+        gr = b["load"]("gates_report")
+        assert gr["status"] == "not_generated"
+        assert gr["all_passed"] is None and gr["is_measured_run"] is False
+        assert gr["cases"] == [] and gr["total_tests"] == 0
+
+        # Full public_safe penetration over JSONs + binary SQLite bytes
+        if vis == "public_safe":
+            assert scan_directory_for_private_markers(b["dir"], _PHASE2_PRIVATE_RAW_MARKERS) == []
+
+    # B7 gates_reporter cache honesty: stale-commit cache refused, matching measured cache accepted
+    unrun = gates_reporter.get_or_build_gates_report_payload()
+    assert unrun["status"] == "not_generated" and unrun["all_passed"] is None
+    cache_path = tmp_path / "_latest_gates_report.json"
+    fake_measured = {"status": "measured_pytest_run", "all_passed": True, "git_commit": "deadbee", "cases": [{"name": "x"}]}
+    cache_path.write_text(json.dumps(fake_measured), encoding="utf-8")
+    stale = gates_reporter.get_or_build_gates_report_payload(cache_path=cache_path)
+    assert stale["status"] == "not_generated" and stale["all_passed"] is None
+    current = gates_reporter.get_current_git_commit()
+    if current is not None:
+        cache_path.write_text(json.dumps({**fake_measured, "git_commit": current}), encoding="utf-8")
+        accepted = gates_reporter.get_or_build_gates_report_payload(cache_path=cache_path)
+        assert accepted["status"] == "measured_pytest_run" and accepted["git_commit"] == current
+
+
+# ------------------------------- Block B: live server --------------------------------
+
+
+def _parse_sse_events(body: str) -> list[dict]:
+    events: list[dict] = []
+    for block in body.split("\n\n"):
+        if not block.strip():
+            continue
+        ev: dict = {}
+        for line in block.splitlines():
+            if line.startswith("id: "):
+                ev["id"] = int(line[4:])
+            elif line.startswith("event: "):
+                ev["event"] = line[7:]
+            elif line.startswith("data: "):
+                ev["data"] = json.loads(line[6:])
+        if ev:
+            events.append(ev)
+    return events
+
+
+_LIVE_NO_KEY_ENV = {"DEEPSEEK_API_KEY": None, "DASHSCOPE_API_KEY": None, "GITHUB_TOKEN": None, "OPENAI_API_KEY": None}
+
+
+def test_phase2_block_b_live_server_loopback_health_and_discover_isolation(tmp_path: Path):
+    """Block B: loopback guard (incl. CLI serve-v3), boolean-only health, and per-platform discover failure isolation."""
+    from starlette.testclient import TestClient
+    from typer.testing import CliRunner
+
+    from shipdiff.cli import app as cli_app
+    from shipdiff.v3.live_server import create_live_app, run_live_server, validate_loopback_host
+
+    for bad_host in ("0.0.0.0", "192.168.1.10", "example.com", ""):
+        with pytest.raises(ValueError, match="loopback"):
+            validate_loopback_host(bad_host)
+    with pytest.raises(ValueError, match="loopback"):
+        run_live_server(host="0.0.0.0", port=8799, runs_dir=tmp_path / "never")
+    for ok_host in ("127.0.0.1", "localhost", "::1"):
+        assert validate_loopback_host(ok_host) == ok_host
+    cli_bad = CliRunner().invoke(cli_app, ["serve-v3", "--host", "0.0.0.0", "--port", "8799"])
+    assert cli_bad.exit_code != 0
+
+    secret_ds = "sk-ds-SECRET-test-0001"
+    secret_gh = "ghp_FAKE_TOKEN_SECRET_42"
+
+    async def _apple_hangs(query: str) -> list[dict]:
+        await asyncio.sleep(5.0)
+        return [{"target_id": "never"}]
+
+    def _gplay_ok(query: str) -> list[dict]:
+        return [{"target_id": "com.demo.editor", "package": "com.demo.editor", "name": f"{query} Editor"}]
+
+    def _github_ok(query: str) -> list[dict]:
+        return [{"target_id": "demo/sdk", "repo": "demo/sdk", "name": "demo/sdk", "stars": 7}]
+
+    app = create_live_app(
+        runs_dir=tmp_path / "live_runs",
+        discover_handlers={"apple_rss": _apple_hangs, "google_play": _gplay_ok, "github_api": _github_ok},
+        env_overrides={**_LIVE_NO_KEY_ENV, "DEEPSEEK_API_KEY": secret_ds},
+        discover_timeout_s=0.3,
+    )
+    client = TestClient(app)
+
+    health_resp = client.get("/api/v3/health")
+    assert health_resp.status_code == 200
+    assert secret_ds not in health_resp.text and "sk-" not in health_resp.text
+    health = health_resp.json()
+    assert health["ok"] is True and health["bind_policy"] == "loopback_only_127.0.0.1"
+    assert health["platforms"] == ["google_play", "apple_rss", "github_api"]
+    assert health["modes"] == ["fast_demo", "deep_audit"]
+    assert health["archive_sqlite_ready"] is ARCHIVE_EXISTS
+    for k, v in health["llm_keys_configured"].items():
+        assert isinstance(v, bool), f"health key {k} must be strict bool"
+    assert health["llm_keys_configured"] == {"deepseek": True, "qwen_dashscope": False, "any_live_llm": True}
+
+    # CORS: loopback origin allowed, external origin NOT reflected
+    ok_cors = client.get("/api/v3/health", headers={"Origin": "http://localhost:5173"})
+    assert ok_cors.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    bad_cors = client.get("/api/v3/health", headers={"Origin": "https://evil.example.com"})
+    assert bad_cors.headers.get("access-control-allow-origin") is None
+
+    assert client.get("/api/v3/discover?q=").status_code == 400
+    assert client.get("/api/v3/discover?q=demo&platforms=google_play,tiktok").status_code == 400
+
+    disc = client.get("/api/v3/discover?q=DemoCo")
+    assert disc.status_code == 200
+    dj = disc.json()
+    assert dj["ok"] is True and dj["requires_user_confirmation"] is True
+    assert {c["platform"] for c in dj["candidates"]} == {"google_play", "github_api"}
+    assert dj["platform_status"]["google_play"]["ok"] is True and dj["platform_status"]["github_api"]["ok"] is True
+    assert dj["platform_status"]["apple_rss"]["ok"] is False
+    assert "timeout" in dj["platform_status"]["apple_rss"]["error"]
+
+    def _github_raises(query: str) -> list[dict]:
+        raise RuntimeError(f"GitHub 401 for token {secret_gh}")
+
+    app_err = create_live_app(
+        runs_dir=tmp_path / "live_runs_err",
+        discover_handlers={"google_play": _gplay_ok, "github_api": _github_raises},
+        env_overrides={**_LIVE_NO_KEY_ENV, "GITHUB_TOKEN": secret_gh},
+        discover_timeout_s=1.0,
+    )
+    disc_err = TestClient(app_err).get("/api/v3/discover?q=DemoCo&platforms=google_play,github_api")
+    assert disc_err.status_code == 200
+    assert secret_gh not in disc_err.text
+    dje = disc_err.json()
+    assert [c["platform"] for c in dje["candidates"]] == ["google_play"]
+    assert dje["platform_status"]["github_api"]["ok"] is False
+    assert "[REDACTED_SECRET]" in dje["platform_status"]["github_api"]["error"]
+    assert set(dje["platform_status"]) == {"google_play", "github_api"}
+
+
+@pytest.mark.skipif(not ARCHIVE_EXISTS, reason="Archive SQLite required")
+def test_phase2_block_b_live_runs_sse_fast_demo_deep_audit_and_review(tmp_path: Path):
+    """Block B: fast_demo (fixture + honest no-key deterministic_only), deep_audit audit event, SSE stream, and review."""
+    import sqlite3
+
+    from starlette.testclient import TestClient
+
+    from shipdiff.v3.live_server import FAST_DEMO_CAVEAT_ZH, create_live_app
+
+    archive_stat_before = DEFAULT_ARCHIVE_DB.stat()
+    runs_dir = tmp_path / "live_runs"
+
+    def _gplay_fetch(target: dict, per_target_cap: int) -> list[dict]:
+        texts = [
+            (1, "15.7.50", "App keeps crashing on export after the new update, lost my whole project."),
+            (1, "15.7.50", "Paywall again: I am a paid user but the upgrade prompt blocks every export."),
+            (2, "15.7.42", "Bluetooth disconnect every time I sync the camera, battery drains fast."),
+            (5, "15.7.50", "Great templates and smooth timeline, love it."),
+            (3, "15.7.42", "Support ticket has no response for a week."),
+            (1, "15.7.50", "Refund refused after being charged twice for the subscription."),
+        ]
+        rows = []
+        for idx in range(min(per_target_cap, 18)):
+            rating, ver, txt = texts[idx % len(texts)]
+            rows.append(
+                {
+                    "source_record_id": f"gp_{idx:03d}",
+                    "rating": rating,
+                    "version": ver,
+                    "market": "US",
+                    "lang": "en",
+                    "created_at": f"2026-12-{(idx % 20) + 1:02d}T10:00:00+00:00",
+                    "full_text": f"{txt} (#{idx})",
+                    "reply_content": "Thanks, we're on it." if idx % 4 == 0 else None,
+                }
+            )
+        return rows
+
+    def _apple_fetch(target: dict, per_target_cap: int) -> list[dict]:
+        return [
+            {
+                "source_record_id": f"ap_{idx:03d}",
+                "rating": 1 if idx % 2 == 0 else 4,
+                "version": "15.7.50",
+                "market": "DE",
+                "lang": "de",
+                "created_at": f"2026-11-{idx + 1:02d}T08:00:00+00:00",
+                "full_text": f"Nach dem Update stürzt der Export ständig ab, sehr slow und laggy. Nr {idx}",
+            }
+            for idx in range(min(per_target_cap, 10))
+        ]
+
+    app = create_live_app(
+        runs_dir=runs_dir,
+        archive_db_path=DEFAULT_ARCHIVE_DB,
+        fetch_handlers={"google_play": _gplay_fetch, "apple_rss": _apple_fetch},
+        env_overrides=dict(_LIVE_NO_KEY_ENV),
+    )
+    client = TestClient(app)
+
+    # Request validation
+    assert client.post("/api/v3/runs", json={"company_query": "x", "targets": []}).status_code == 400
+    assert client.post(
+        "/api/v3/runs",
+        json={"targets": [{"platform": "google_play", "target_id": "a.b"}], "mode": "turbo"},
+    ).status_code == 400
+    assert client.get("/api/v3/runs/run_does_not_exist_123/events").status_code == 404
+
+    def _run_and_stream(body: dict) -> tuple[dict, list[dict]]:
+        resp = client.post("/api/v3/runs", json={**body, "run_sync_for_test": True})
+        assert resp.status_code == 200, resp.text
+        rj = resp.json()
+        assert rj["ok"] is True and rj["status"] == "completed"
+        sse = client.get(rj["events_url"])
+        assert sse.status_code == 200
+        assert sse.headers["content-type"].startswith("text/event-stream")
+        assert sse.headers.get("cache-control") == "no-cache"
+        evs = _parse_sse_events(sse.text)
+        assert [e["id"] for e in evs] == list(range(1, len(evs) + 1))
+        assert all(e["event"] == e["data"]["type"] for e in evs)
+        assert evs[0]["event"] == "run.started" and evs[-1]["event"] == "run.completed"
+        return rj, evs
+
+    def _assert_isolated_run_store(run_id: str, expected_ingested: int) -> None:
+        run_dir = runs_dir / run_id
+        assert run_dir.parent == runs_dir
+        for fname in ("run.sqlite", "events.ndjson", "live_run_summary.json"):
+            assert (run_dir / fname).exists(), f"missing {fname}"
+        rconn = sqlite3.connect(f"file:{(run_dir / 'run.sqlite').resolve()}?mode=ro", uri=True)
+        try:
+            assert rconn.execute("SELECT status FROM run_meta").fetchone()[0] == "completed"
+            assert rconn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == expected_ingested
+            assert rconn.execute("SELECT COUNT(*) FROM run_predictions").fetchone()[0] >= 1
+        finally:
+            rconn.close()
+
+    targets = [
+        {"platform": "google_play", "target_id": "com.demo.editor", "name": "DemoCo Editor"},
+        {"platform": "apple_rss", "target_id": "1234567890", "name": "DemoCo Editor", "country": "de"},
+        {"platform": "github_api", "target_id": "democo/sdk", "name": "democo/sdk"},
+    ]
+
+    # (1) fast_demo + use_fixture=True (explicit fixture_stub, never disguised as live)
+    fx_resp, fx_evs = _run_and_stream(
+        {"company_query": "DemoCo", "targets": targets, "focus_topic": "export", "mode": "fast_demo", "use_fixture": True}
+    )
+    assert fx_resp["input_origin"] == "fixture_demo" and fx_resp["sample_cap"] == 100
+    fx_types = [e["event"] for e in fx_evs]
+    for required in ("card.ingested", "stats.checked", "extraction.verified", "run.completed"):
+        assert required in fx_types, f"fast_demo fixture SSE missing {required}"
+    assert fx_types.index("stats.checked") > max(i for i, t in enumerate(fx_types) if t == "card.ingested")
+    cards = [e["data"]["payload"] for e in fx_evs if e["event"] == "card.ingested"]
+    assert {c["platform"] for c in cards} == {"google_play", "apple_rss", "github_api"}
+    assert [c["ingested_so_far"] for c in cards] == list(range(1, len(cards) + 1))
+    for c in cards:
+        assert c["sample_cap"] == 100 and len(c["excerpt"]) <= 140
+    fx_done = fx_evs[-1]["data"]["payload"]
+    assert fx_done["is_fast_demo"] is True and fx_done["mode"] == "fast_demo"
+    assert fx_done["sample_cap"] == 100 and 0 < fx_done["total_ingested"] <= 100
+    assert fx_done["total_ingested"] == len(cards)
+    assert 0 < fx_done["extracted_count"] <= 16
+    assert fx_done["is_live_model"] is False and fx_done["extraction_mode"] == "fixture_stub"
+    assert fx_done["caveat_zh"] == FAST_DEMO_CAVEAT_ZH and fx_done["caveat_en"]
+    assert fx_done["wall_clock_ms"] >= 1
+    for e in fx_evs:
+        if e["event"] in ("extraction.verified", "extraction.rejected"):
+            assert e["data"]["payload"]["is_live_model"] is False
+            assert e["data"]["payload"]["extraction_mode"] == "fixture_stub"
+    _assert_isolated_run_store(fx_resp["run_id"], fx_done["total_ingested"])
+
+    # (2) fast_demo + use_fixture=False + NO keys + mocked fetchers -> honest deterministic_only degradation
+    dt_resp, dt_evs = _run_and_stream(
+        {
+            "company_query": "DemoCo",
+            "targets": targets[:2],
+            "focus_topic": "export",
+            "mode": "fast_demo",
+            "use_fixture": False,
+        }
+    )
+    assert dt_resp["input_origin"] == "live_fetch"
+    dt_types = [e["event"] for e in dt_evs]
+    for required in ("card.ingested", "stats.checked", "extraction.verified", "run.completed"):
+        assert required in dt_types, f"deterministic_only SSE missing {required}"
+    stats_payload = next(e["data"]["payload"] for e in dt_evs if e["event"] == "stats.checked")
+    assert stats_payload["total_ingested"] == 28
+    dt_done = dt_evs[-1]["data"]["payload"]
+    assert dt_done["is_fast_demo"] is True and dt_done["sample_cap"] == 100
+    assert dt_done["total_ingested"] == 28
+    assert dt_done["extraction_mode"] == "deterministic_only"
+    assert dt_done["is_live_model"] is False
+    assert dt_done["honest_degradation_note_zh"] and dt_done["caveat_zh"] == FAST_DEMO_CAVEAT_ZH
+    assert dt_done["tokens_in"] == 0 and dt_done["tokens_out"] == 0
+    for e in dt_evs:
+        if e["event"] == "extraction.verified":
+            p = e["data"]["payload"]
+            assert p["extraction_mode"] == "deterministic_only" and p["is_live_model"] is False
+            assert p["l1_verified"] is True and p["honest_degradation_note_zh"]
+            if p["verbatim_quote"] and p["segment_text"]:
+                lo, hi = p["local_utf16_range"]
+                assert slice_utf16(p["segment_text"], lo, hi) == p["verbatim_quote"]
+    _assert_isolated_run_store(dt_resp["run_id"], 28)
+
+    # (3) deep_audit + fixture: cross-family audit event + non-fast-demo honest caps
+    da_resp, da_evs = _run_and_stream(
+        {"company_query": "DemoCo", "targets": targets, "focus_topic": "export", "mode": "deep_audit", "use_fixture": True}
+    )
+    assert da_resp["sample_cap"] == 1200 and da_resp["is_fast_demo"] is False
+    da_types = [e["event"] for e in da_evs]
+    assert "audit.completed" in da_types
+    assert da_types.index("audit.completed") < da_types.index("run.completed")
+    audit_payload = next(e["data"]["payload"] for e in da_evs if e["event"] == "audit.completed")
+    for key in ("audit_coverage_rate", "disagreement_rate", "second_model_unavailable", "reviewed_count", "conservation"):
+        assert key in audit_payload
+    assert audit_payload["is_live_auditor"] is False
+    assert audit_payload["primary_family"] != audit_payload["auditor_family"]
+    cons = audit_payload["conservation"]
+    assert cons["N"] == cons["A"] + cons["U"] + cons["D"] + cons["E"]
+    da_done = da_evs[-1]["data"]["payload"]
+    assert da_done["is_fast_demo"] is False and da_done["sample_cap"] == 1200 and da_done["mode"] == "deep_audit"
+    assert da_done["is_live_model"] is False and da_done["extraction_mode"] == "fixture_stub"
+    assert da_done["audit_summary"]["audit_coverage_rate"] == audit_payload["audit_coverage_rate"]
+
+    # (4) Review: archive Filmora snapshot + isolated run snapshot
+    rv_bad = client.post("/api/v3/runs/archive_filmora/review", json={"question": ""})
+    assert rv_bad.status_code == 400
+    assert client.post("/api/v3/runs/run_missing_999/review", json={"question": "q"}).status_code == 404
+
+    arch = client.post(
+        "/api/v3/runs/archive_filmora/review",
+        json={"question": "晚组低星少了 12.3 个百分点，能证明改版有效吗？"},
+    )
+    assert arch.status_code == 200
+    aj = arch.json()
+    assert aj["ok"] is True and aj["run_id"] == "archive_filmora"
+    assert aj["execution_mode"] == "auto_recompute"
+    assert aj["verdict"] == "insufficient_retract"
+    assert aj["outcome"]["verdict"] == aj["verdict"]
+    assert [s["tool"] for s in aj["trace"]][:2] == ["get_stat", "search_evidence"]
+    assert aj["trace"][1]["args"]["market"] == "DE"
+    assert aj["trace"][1]["tool_result"]["search_domain"] == "full_eligible_cohort_sqlite_ro"
+    assert aj["trace"][1]["tool_result"]["search_pool_size"] == 1461
+    assert aj["tool_calls_used"] <= 4
+
+    iso = client.post(
+        f"/api/v3/runs/{fx_resp['run_id']}/review",
+        json={"question": "这批评论里导出问题有核验原话吗？"},
+    )
+    assert iso.status_code == 200
+    ij = iso.json()
+    assert ij["ok"] is True and ij["run_id"] == fx_resp["run_id"]
+    assert ij["execution_mode"] == "auto_recompute"
+    assert ij["verdict"] in ("supported", "narrow_scope", "insufficient_retract")
+    assert len(ij["trace"]) >= 1 and ij["tool_calls_used"] <= 4
+    assert ij["snapshot_id"] != aj["snapshot_id"]
+    for step in ij["trace"]:
+        assert step["duration_us"] >= 1 and isinstance(step["tool_result"], dict)
+
+    # Redline: archive SQLite untouched by every live/fixture/review path
+    archive_stat_after = DEFAULT_ARCHIVE_DB.stat()
+    assert archive_stat_after.st_size == archive_stat_before.st_size
+    assert archive_stat_after.st_mtime_ns == archive_stat_before.st_mtime_ns

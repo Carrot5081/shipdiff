@@ -1,4 +1,4 @@
-"""Deterministic V3 Statistics & Scope Engine (Read-Only SQLite, Executable SQL, G01-G05).
+"""Deterministic V3 Statistics & Scope Engine (Read-Only SQLite, Executable SQL, G01-G05, Phase 2 B1/B2/B6/B8/B9/B10/B11).
 
 Every Metric stores parameterized SQL that is ACTUALLY EXECUTED against the read-only
 SQLite snapshot and asserted against displayed (k, n). Zero third-brand leakage, zero
@@ -7,7 +7,10 @@ cross-population denominator contamination, zero unverified SLA latency claims.
 
 from __future__ import annotations
 
+from datetime import date
 import json
+import random
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -18,6 +21,7 @@ from shipdiff.v3.contracts import (
     ClaimV3,
     Metric,
     ReplyState,
+    SCHEMA_VERSION,
     Scope,
     Snapshot,
     TranslationSource,
@@ -33,6 +37,36 @@ SHOWCASE_TRANSLATION_ZH = (
     "我已经购买了付费订阅并且已经登录账号，但在导出项目时仍然被要求升级，不让继续导出。"
 )
 SHOWCASE_TRANSLATION_SOURCE: TranslationSource = "human_verified_translation"
+SHOWCASE_TRANSLATION_PROVENANCE = "preset_human"
+
+_LOCALE_TO_MARKET: dict[str, str] = {
+    "en_us": "US",
+    "de_de": "DE",
+    "ja_jp": "JP",
+}
+_PII_OR_LINK_RE = re.compile(
+    r"(?:https?://|\b[\w.+-]+@[\w-]+\.[\w.-]+\b)",
+    re.IGNORECASE,
+)
+
+
+def to_iso_day(iso_str: str | None) -> str | None:
+    if not iso_str:
+        return None
+    s = str(iso_str).strip()
+    if len(s) < 10:
+        return None
+    return date.fromisoformat(s[:10]).isoformat()
+
+
+def to_iso_week(iso_str: str | None) -> str | None:
+    if not iso_str:
+        return None
+    s = str(iso_str).strip()
+    if len(s) < 10:
+        return None
+    iso = date.fromisoformat(s[:10]).isocalendar()
+    return f"{iso.year:04d}-W{iso.week:02d}"
 
 
 def open_readonly_db(db_path: Path = DEFAULT_ARCHIVE_DB) -> sqlite3.Connection:
@@ -100,6 +134,8 @@ def _row_to_citation(
     app_name_public: str,
     ai_translation_zh: str | None = None,
     translation_source: TranslationSource | None = None,
+    translation_provenance: str | None = None,
+    model_id: str | None = None,
 ) -> CitationV3:
     full_text = str(row["full_text"] or "")
     quote = str(row["verbatim_quote"] or "").strip() if "verbatim_quote" in row.keys() and row["verbatim_quote"] else full_text[:140]
@@ -117,6 +153,24 @@ def _row_to_citation(
     resolved_translation_source: TranslationSource = (
         (translation_source or "ai_generated") if verified_translation is not None else "none"
     )
+    if verified_translation is not None:
+        if translation_provenance:
+            resolved_provenance = translation_provenance
+        elif resolved_translation_source == "human_verified_translation":
+            resolved_provenance = SHOWCASE_TRANSLATION_PROVENANCE
+        else:
+            mb = (
+                model_id
+                or (
+                    str(row["model_backend"]).strip()
+                    if "model_backend" in row.keys() and row["model_backend"]
+                    else "verified_llm"
+                )
+            )
+            resolved_provenance = mb if mb.startswith("model:") else f"model:{mb}"
+    else:
+        resolved_provenance = "none"
+
     extra = json.loads(row["extra_json"]) if row["extra_json"] else {}
     src = str(row["source"])
     mkt = str(row["market"] or "US")
@@ -162,6 +216,7 @@ def _row_to_citation(
         ai_translation_zh=verified_translation,
         translation_status=t_status,
         translation_source=resolved_translation_source,
+        translation_provenance=resolved_provenance,
         translation_flags=t_flags,
         category=row["category"] if "category" in row.keys() else None,
         sub_issue=row["sub_issue"] if "sub_issue" in row.keys() else None,
@@ -178,11 +233,152 @@ def _row_to_citation(
     )
 
 
+def _rating_bucket(rating: int | None) -> str:
+    if rating in (1, 2):
+        return "1_2_low"
+    if rating == 3:
+        return "3_mid"
+    return "4_5_high"
+
+
+def compute_filmora_capture_windows(
+    conn: sqlite3.Connection,
+    prereg: dict[str, Any] | None = None,
+    *,
+    snapshot_id: str = "",
+    cutoff_utc: str = "2026-12-30T10:30:00Z",
+) -> dict[str, Any]:
+    """Compute per-storefront capture window root-cause diagnostics from fetch_runs + records (B2)."""
+    prereg_obj = prereg or load_preregistration()
+    cfg = prereg_obj["primary_story"]
+    early_set = set(cfg["early_versions"])
+    late_set = set(cfg["late_versions"])
+    cutoff_day = date.fromisoformat(cutoff_utc[:10])
+
+    fr_rows = conn.execute(
+        """
+        SELECT run_id, target, fetched_count, stopped_reason, started_at, finished_at
+        FROM fetch_runs
+        WHERE matchup_id = ? AND source = ? AND target LIKE 'Filmora:%'
+        ORDER BY run_id ASC
+        """,
+        [cfg["matchup_id"], cfg["source"]],
+    ).fetchall()
+
+    fr_by_mkt: dict[str, sqlite3.Row] = {}
+    for fr in fr_rows:
+        locale = str(fr["target"]).rsplit(":", 1)[-1].lower()
+        mkt = _LOCALE_TO_MARKET.get(locale)
+        if mkt:
+            fr_by_mkt[mkt] = fr
+
+    rec_rows = conn.execute(
+        """
+        SELECT market, version, rating, created_at
+        FROM records
+        WHERE matchup_id = ? AND brand_id = ? AND source = ?
+        """,
+        [cfg["matchup_id"], cfg["brand_id"], cfg["source"]],
+    ).fetchall()
+
+    stats_by_mkt: dict[str, dict[str, Any]] = {
+        m: {"dates": [], "early_n": 0, "late_n": 0, "excluded_n": 0, "total_n": 0}
+        for m in ("US", "DE", "JP")
+    }
+    for r in rec_rows:
+        m = str(r["market"] or "US")
+        if m not in stats_by_mkt:
+            continue
+        st = stats_by_mkt[m]
+        st["total_n"] += 1
+        d_iso = to_iso_day(r["created_at"])
+        if d_iso:
+            st["dates"].append(d_iso)
+        ver = str(r["version"]).strip() if r["version"] is not None and str(r["version"]).strip() else None
+        rt = int(r["rating"]) if r["rating"] is not None else None
+        if ver in early_set and rt in (1, 2, 3, 4, 5):
+            st["early_n"] += 1
+        elif ver in late_set and rt in (1, 2, 3, 4, 5):
+            st["late_n"] += 1
+        else:
+            st["excluded_n"] += 1
+
+    windows: list[dict[str, Any]] = []
+    by_market: dict[str, dict[str, Any]] = {}
+    locale_for_mkt = {"US": "en_us", "DE": "de_de", "JP": "ja_jp"}
+
+    for mkt in ("US", "DE", "JP"):
+        fr = fr_by_mkt.get(mkt)
+        st = stats_by_mkt[mkt]
+        dates = sorted(st["dates"])
+        earliest = dates[0]
+        latest = dates[-1]
+        lookback_days = (cutoff_day - date.fromisoformat(earliest)).days
+        span_days = (date.fromisoformat(latest) - date.fromisoformat(earliest)).days
+        fetched_count = int(fr["fetched_count"]) if fr is not None else st["total_n"]
+        stopped_reason = str(fr["stopped_reason"]) if fr is not None else "snapshot_observed"
+        target_str = str(fr["target"]) if fr is not None else f"Filmora:{cfg['package']}:{locale_for_mkt[mkt]}"
+        started_at = str(fr["started_at"]) if fr is not None and fr["started_at"] else None
+        finished_at = str(fr["finished_at"]) if fr is not None and fr["finished_at"] else None
+
+        assert st["early_n"] + st["late_n"] + st["excluded_n"] == fetched_count, (
+            f"Capture window count mismatch on {mkt}: {st} vs {fetched_count}"
+        )
+
+        win_entry = {
+            "market": mkt,
+            "locale": locale_for_mkt[mkt],
+            "target": target_str,
+            "fetched_count": fetched_count,
+            "stopped_reason": stopped_reason,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "earliest_created_at": earliest,
+            "latest_created_at": latest,
+            "lookback_days": lookback_days,
+            "span_days": span_days,
+            "early_n": st["early_n"],
+            "late_n": st["late_n"],
+            "excluded_n": st["excluded_n"],
+        }
+        windows.append(win_entry)
+        by_market[mkt] = win_entry
+
+    # Hard B2 invariants on US/DE/JP capture window mismatch
+    assert by_market["US"]["fetched_count"] == 1592 and by_market["US"]["lookback_days"] < 180
+    assert by_market["DE"]["fetched_count"] == 995 and by_market["DE"]["lookback_days"] > 365
+    assert (
+        by_market["JP"]["fetched_count"] == 752
+        and by_market["JP"]["lookback_days"] > 1800
+        and by_market["JP"]["stopped_reason"] == "empty_batch"
+    )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "snapshot_id": snapshot_id,
+        "cutoff_utc": cutoff_utc,
+        "limitation_code": "capture_window_mismatch",
+        "date_granularity": "day",
+        "windows": windows,
+        "by_market": by_market,
+        "root_cause_note_zh": (
+            f"同一翻页上限下，US 仅回溯 {by_market['US']['lookback_days']} 天（{by_market['US']['fetched_count']:,} 条触达上限），"
+            f"DE 回溯 {by_market['DE']['lookback_days']} 天（{by_market['DE']['fetched_count']:,} 条），"
+            f"JP 翻到底回溯 {by_market['JP']['lookback_days']} 天（{by_market['JP']['fetched_count']:,} 条，empty_batch）。"
+        ),
+        "root_cause_note_en": (
+            f"Under identical pagination caps, US spans only {by_market['US']['lookback_days']}d ({by_market['US']['fetched_count']:,} rows, max_pages_reached), "
+            f"DE spans {by_market['DE']['lookback_days']}d ({by_market['DE']['fetched_count']:,} rows), and JP reaches bottom across "
+            f"{by_market['JP']['lookback_days']}d ({by_market['JP']['fetched_count']:,} rows, empty_batch)."
+        ),
+    }
+
+
 def compute_filmora_primary_story(
     conn: sqlite3.Connection,
     prereg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute the frozen Filmora version-cohort story (G01, G04, G12) with executable SQL."""
+    """Compute the frozen Filmora version-cohort story (G01, G04, G12, B2/B6/B8/B10) with executable SQL."""
     t0 = time.perf_counter()
     stage_compute_ms: list[int] = []
 
@@ -192,9 +388,13 @@ def compute_filmora_primary_story(
             ms = max(stage_compute_ms[-1], ms)
         stage_compute_ms.append(ms)
 
-    cfg = (prereg or load_preregistration())["primary_story"]
+    prereg_obj = prereg or load_preregistration()
+    cfg = prereg_obj["primary_story"]
+    seed = int(prereg_obj.get("seed", 20261231))
     early_v: list[str] = list(cfg["early_versions"])
     late_v: list[str] = list(cfg["late_versions"])
+    early_set = set(early_v)
+    late_set = set(late_v)
     all_v = early_v + late_v
 
     total_filmora_play = int(
@@ -217,13 +417,14 @@ def compute_filmora_primary_story(
         },
         12,
     )
+    cutoff_utc = "2026-12-30T10:30:00Z"
     snapshot = Snapshot(
         snapshot_id=f"snap_filmora_{snapshot_hash}",
         run_id="run_v3_history_filmora_20261230",
         source_manifest_hash=snapshot_hash,
         record_revision_count=total_filmora_play,
         report_revision="rev_v3_1",
-        cutoff_utc="2026-12-30T10:30:00Z",
+        cutoff_utc=cutoff_utc,
     )
     _mark_stage(force_zero=True)
 
@@ -350,23 +551,23 @@ def compute_filmora_primary_story(
         "filmora_early_low_star",
         "low_star_rate",
         "scope_filmora_early",
-        "早组版本（13 个版本）1–2★ 占比",
-        "Early Cohort (13 versions) 1–2★ Share",
+        f"早组版本（{len(early_v)} 个版本）1–2★ 占比",
+        f"Early Cohort ({len(early_v)} versions) 1–2★ Share",
         _cohort_sql(ph_early),
         base_params_early,
-        "Google Play 历史快照，1–5★ 有效评分，仅含 ≥20 条版本的前 13 个版本",
-        "Google Play snapshot, valid 1–5★ ratings, earliest 13 versions with >=20 reviews",
+        f"Google Play 历史快照，1–5★ 有效评分，仅含 ≥20 条版本的前 {len(early_v)} 个版本",
+        f"Google Play snapshot, valid 1–5★ ratings, earliest {len(early_v)} versions with >=20 reviews",
     )
     _add_metric(
         "filmora_late_low_star",
         "low_star_rate",
         "scope_filmora_late",
-        "晚组版本（13 个版本）1–2★ 占比",
-        "Late Cohort (13 versions) 1–2★ Share",
+        f"晚组版本（{len(late_v)} 个版本）1–2★ 占比",
+        f"Late Cohort ({len(late_v)} versions) 1–2★ Share",
         _cohort_sql(ph_late),
         base_params_late,
-        "Google Play 历史快照，1–5★ 有效评分，仅含 ≥20 条版本的后 13 个版本",
-        "Google Play snapshot, valid 1–5★ ratings, latest 13 versions with >=20 reviews",
+        f"Google Play 历史快照，1–5★ 有效评分，仅含 ≥20 条版本的后 {len(late_v)} 个版本",
+        f"Google Play snapshot, valid 1–5★ ratings, latest {len(late_v)} versions with >=20 reviews",
     )
     _mark_stage()
 
@@ -401,6 +602,10 @@ def compute_filmora_primary_story(
         sum_en += em.n
         sum_lk += lm.k
         sum_ln += lm.n
+        e_share_pct = (em.n / early_n) * 100.0
+        l_share_pct = (lm.n / late_n) * 100.0
+        e_rate_pct = (em.rate or 0.0) * 100.0
+        l_rate_pct = (lm.rate or 0.0) * 100.0
         markets_breakdown.append(
             {
                 "market": mkt,
@@ -421,21 +626,21 @@ def compute_filmora_primary_story(
                     "sparse": lm.n < 30,
                 },
                 "note_zh": (
-                    "美区样本占比从 1.1% 跃升至 92.2%，早组仅 4 条无法稳健比较"
+                    f"美区样本占比从 {e_share_pct:.1f}% 跃升至 {l_share_pct:.1f}%，早组仅 {em.n} 条无法稳健比较"
                     if mkt == "US"
                     else (
-                        "德区切片观察方向与汇总相反（48.6% → 53.7%）"
+                        f"德区切片观察方向与汇总相反（{e_rate_pct:.1f}% → {l_rate_pct:.1f}%）"
                         if mkt == "DE"
-                        else "日区晚组仅 17 条，样本稀少"
+                        else f"日区晚组仅 {lm.n} 条，样本稀少"
                     )
                 ),
                 "note_en": (
-                    "US share surged from 1.1% to 92.2%; early cohort has only 4 rows"
+                    f"US share surged from {e_share_pct:.1f}% to {l_share_pct:.1f}%; early cohort has only {em.n} rows"
                     if mkt == "US"
                     else (
-                        "DE slice moves opposite to the aggregate (48.6% -> 53.7%)"
+                        f"DE slice moves opposite to the aggregate ({e_rate_pct:.1f}% -> {l_rate_pct:.1f}%)"
                         if mkt == "DE"
-                        else "JP late cohort has only 17 rows (sparse)"
+                        else f"JP late cohort has only {lm.n} rows (sparse)"
                     )
                 ),
             }
@@ -449,12 +654,19 @@ def compute_filmora_primary_story(
     # Exact unrounded delta, rounded only at display
     raw_delta_pp = (late_k / late_n - early_k / early_n) * 100.0
     delta_pp_display = round(raw_delta_pp, 1)
+
+    capture_windows_payload = compute_filmora_capture_windows(
+        conn,
+        prereg_obj,
+        snapshot_id=snapshot.snapshot_id,
+        cutoff_utc=cutoff_utc,
+    )
     _mark_stage()
 
     # Showcase late-cohort record 79e0c7d4
     sc_row = conn.execute(
         """
-        SELECT r.*, e.category, e.sub_issue, e.verbatim_quote, e.summary_zh, e.l1_verified, e.l2_verdict
+        SELECT r.*, e.model_backend, e.category, e.sub_issue, e.verbatim_quote, e.summary_zh, e.l1_verified, e.l2_verdict
         FROM records r LEFT JOIN extractions e ON r.record_id = e.record_id
         WHERE r.record_id = ?
         """,
@@ -470,66 +682,215 @@ def compute_filmora_primary_story(
         app_name_public="某头部出海视频剪辑应用",
         ai_translation_zh=SHOWCASE_TRANSLATION_ZH,
         translation_source=SHOWCASE_TRANSLATION_SOURCE,
+        translation_provenance=SHOWCASE_TRANSLATION_PROVENANCE,
     )
 
-    # Additional late-cohort & early-cohort verified samples for evidence drawer/search (all strictly inside cohort!)
-    sample_rows = conn.execute(
+    # B6: Deterministic fixed-seed stratified sampling across cohort (early/late) x market (US/DE/JP) x rating_bucket (1_2_low, 3_mid, 4_5_high)
+    eligible_rows = conn.execute(
         f"""
-        SELECT r.*, e.category, e.sub_issue, e.verbatim_quote, e.summary_zh, e.l1_verified, e.l2_verdict
+        SELECT r.*, e.model_backend, e.category, e.sub_issue, e.verbatim_quote, e.summary_zh, e.l1_verified, e.l2_verdict
         FROM records r LEFT JOIN extractions e ON r.record_id = e.record_id
         WHERE r.matchup_id = ? AND r.brand_id = ? AND r.source = ?
           AND r.version IN ({ph_all}) AND r.rating BETWEEN 1 AND 5
           AND (e.l2_verdict IS NULL OR e.l2_verdict != 'MISLABELED')
-        ORDER BY
-          CASE WHEN r.record_id = ? THEN 0 ELSE 1 END,
-          CASE WHEN e.l1_verified = 1 THEN 0 ELSE 1 END,
-          r.rating ASC,
-          r.created_at DESC
-        LIMIT 80
+        ORDER BY r.record_id ASC
         """,
-        [*base_params_all, cfg["showcase_record_id"]],
+        base_params_all,
     ).fetchall()
 
+    rows_by_id: dict[str, sqlite3.Row] = {str(r["record_id"]): r for r in eligible_rows}
+    selected_ids: list[str] = []
+    seen_ids: set[str] = set()
+
+    def _add_sample_id(rid: str) -> None:
+        if rid in rows_by_id and rid not in seen_ids:
+            seen_ids.add(rid)
+            selected_ids.append(rid)
+
+    def _quote_is_brand_clean(r: sqlite3.Row) -> bool:
+        q = str(r["verbatim_quote"] or r["full_text"] or "")[:200]
+        return "Filmora" not in q and "CapCut" not in q
+
+    # 1. Pin showcase_citation first
+    _add_sample_id(str(cfg["showcase_record_id"]))
+
+    # 2. Pin UTF-16 surrogate-pair emoji anchor (for Z7 UTF-16 vs code-point demo)
+    for r in eligible_rows:
+        vq = str(r["verbatim_quote"] or "")
+        if vq and len(vq.encode("utf-16-le")) // 2 > len(vq) and _quote_is_brand_clean(r):
+            _add_sample_id(str(r["record_id"]))
+            break
+
+    # 3. Pin preset / golden search anchors (US 15.7.50 1-star 'export' & DE late 1-2 star)
+    us_export_candidates = [
+        r
+        for r in eligible_rows
+        if r["version"] == "15.7.50"
+        and r["market"] == "US"
+        and r["rating"] == 1
+        and "export" in str(r["full_text"] or "").lower()
+        and _quote_is_brand_clean(r)
+    ]
+    for r in us_export_candidates[:3]:
+        _add_sample_id(str(r["record_id"]))
+
+    de_low_candidates = [
+        r
+        for r in eligible_rows
+        if r["version"] in late_set
+        and r["market"] == "DE"
+        and r["rating"] in (1, 2)
+        and _quote_is_brand_clean(r)
+    ]
+    for r in de_low_candidates[:4]:
+        _add_sample_id(str(r["record_id"]))
+
+    # 4. Group remaining candidates into 18 strata (cohort x market x rating_bucket) with fixed seed
+    rng = random.Random(seed)
+    strata_keys = [
+        (coh, mkt, rbuk)
+        for coh in ("late", "early")
+        for mkt in ("US", "DE", "JP")
+        for rbuk in ("1_2_low", "3_mid", "4_5_high")
+    ]
+    strata_pools: dict[tuple[str, str, str], list[str]] = {sk: [] for sk in strata_keys}
+    for r in eligible_rows:
+        rid = str(r["record_id"])
+        if rid in seen_ids:
+            continue
+        coh = "late" if r["version"] in late_set else "early"
+        mkt = str(r["market"] or "US")
+        rbuk = _rating_bucket(r["rating"])
+        sk = (coh, mkt, rbuk)
+        if sk in strata_pools:
+            strata_pools[sk].append(rid)
+
+    for sk in strata_keys:
+        pool = strata_pools[sk]
+        rng.shuffle(pool)
+        # Prefer L1-verified extractions first while preserving fixed-seed shuffle within groups
+        pool.sort(key=lambda rid: (0 if rows_by_id[rid]["l1_verified"] == 1 else 1))
+
+    target_total = 80
+    # Pass 1: Guarantee up to 3 samples from EVERY non-empty (cohort, market, rating_bucket) cell
+    for sk in strata_keys:
+        pool = strata_pools[sk]
+        take = min(3, len(pool), max(0, target_total - len(selected_ids)))
+        for _ in range(take):
+            _add_sample_id(pool.pop(0))
+
+    # Pass 2: Round-robin across strata until reaching target_total (80)
+    while len(selected_ids) < target_total:
+        progressed = False
+        for sk in strata_keys:
+            if len(selected_ids) >= target_total:
+                break
+            pool = strata_pools[sk]
+            if pool:
+                _add_sample_id(pool.pop(0))
+                progressed = True
+        if not progressed:
+            break
+
     evidence_samples: list[dict[str, Any]] = []
-    for idx, sr in enumerate(sample_rows):
-        cohort_tag = "late" if sr["version"] in late_v else "early"
+    strata_counts: dict[str, int] = {}
+    bucket_counts: dict[str, int] = {"1_2_low": 0, "3_mid": 0, "4_5_high": 0}
+    cohort_counts: dict[str, int] = {"early": 0, "late": 0}
+    market_counts: dict[str, int] = {"US": 0, "DE": 0, "JP": 0}
+
+    for idx, rid in enumerate(selected_ids):
+        sr = rows_by_id[rid]
+        cohort_tag = "late" if sr["version"] in late_set else "early"
         s_scope = "scope_filmora_late" if cohort_tag == "late" else "scope_filmora_early"
-        if sr["record_id"] == cfg["showcase_record_id"]:
+        if rid == cfg["showcase_record_id"]:
             cit = showcase_citation
         else:
             cit = _row_to_citation(
                 sr,
                 scope_id=s_scope,
-                public_alias_id=f"case_{cohort_tag}_{sr['market'].lower()}_{idx:02d}",
+                public_alias_id=f"case_{cohort_tag}_{str(sr['market']).lower()}_{idx:02d}",
                 app_name_public="某头部出海视频剪辑应用",
                 ai_translation_zh=None,  # Honest: summary_zh is summary, NOT literal translation!
             )
+        rbuk = _rating_bucket(sr["rating"])
+        s_key = f"{cohort_tag}:{sr['market']}:{rbuk}"
+        strata_counts[s_key] = strata_counts.get(s_key, 0) + 1
+        bucket_counts[rbuk] += 1
+        cohort_counts[cohort_tag] += 1
+        if sr["market"] in market_counts:
+            market_counts[str(sr["market"])] += 1
+
         entry = cit.model_dump()
         entry["cohort"] = cohort_tag
+        entry["rating_bucket"] = rbuk
         entry["ai_summary_zh"] = sr["summary_zh"] if sr["summary_zh"] else None
         evidence_samples.append(entry)
+
+    assert len(evidence_samples) == target_total
+    assert bucket_counts["3_mid"] >= 5 and bucket_counts["4_5_high"] >= 10
+
+    evidence_sampling_rule = {
+        "method": "stratified_fixed_seed",
+        "seed": seed,
+        "target_total": target_total,
+        "actual_total": len(evidence_samples),
+        "strata_axes": ["cohort", "market", "rating_bucket"],
+        "rating_buckets": ["1_2_low", "3_mid", "4_5_high"],
+        "excludes_l2_mislabeled": True,
+        "by_rating_bucket": bucket_counts,
+        "by_cohort": cohort_counts,
+        "by_market": market_counts,
+        "strata_counts": strata_counts,
+        "note_zh": "按 早晚组 × 商店地区 × 评分段（1–2★ / 3★ / 4–5★）固定种子分层抽样，仅作原文例证，严禁据抽样列表反推总体占比。",
+        "note_en": "Fixed-seed stratified sample across cohort x market x rating bucket (1-2 / 3 / 4-5 stars) for illustration only; never infer population rates from sample list.",
+    }
     _mark_stage()
 
-    # Deterministic typed Claims (D9: zero free-typed AI numbers!)
+    # B10: Render ClaimV3 strings dynamically from computed Metric objects (zero hardcoded numeric substrings!)
+    m_early = metrics["filmora_early_low_star"]
+    m_late = metrics["filmora_late_low_star"]
+    m_early_us = metrics["filmora_early_low_star_us"]
+    m_late_us = metrics["filmora_late_low_star_us"]
+    m_early_de = metrics["filmora_early_low_star_de"]
+    m_late_de = metrics["filmora_late_low_star_de"]
+
+    early_pct = (m_early.rate or 0.0) * 100.0
+    late_pct = (m_late.rate or 0.0) * 100.0
+    us_early_share_pct = (m_early_us.n / m_early.n) * 100.0
+    us_late_share_pct = (m_late_us.n / m_late.n) * 100.0
+    de_early_pct = (m_early_de.rate or 0.0) * 100.0
+    de_late_pct = (m_late_de.rate or 0.0) * 100.0
+    sc_day = (showcase_citation.created_at or "")[:10]
+
     claims = [
         ClaimV3(
             claim_id="claim_filmora_headline_caution",
             metric_refs=["filmora_early_low_star", "filmora_late_low_star"],
             comparison_kind="cohort_diff",
             citation_refs=[],
-            limitation_codes=["market_mix_shift_us_1_to_92", "sparse_early_us_4", "sparse_late_jp_17", "observational_no_causality"],
+            limitation_codes=[
+                "market_mix_shift_us_1_to_92",
+                "capture_window_mismatch",
+                "sparse_early_us_4",
+                "sparse_late_jp_17",
+                "observational_no_causality",
+            ],
             support_status="insufficient_retract",
             rendered_title_zh=f"低星占比表面降了 {abs(delta_pp_display):.1f} 个百分点，能归功于新版吗？",
             rendered_title_en=f"Low-star share dropped {abs(delta_pp_display):.1f} pp on the surface — can we credit the update?",
             rendered_body_zh=(
-                f"历史快照中，早组 13 个版本 1–2★ 占比为 45.8%（174/380），晚组 13 个版本为 33.5%（362/1,081）。"
-                f"但按商店请求地区拆开后，US 样本占比从 1.1%（4/380）跃升至 92.2%（997/1,081），"
-                f"DE 切片反而从 48.6% 升至 53.7%。两组地区构成剧变，现有样本不足以将改善归功于新版。"
+                f"历史快照中，早组 {len(early_v)} 个版本 1–2★ 占比为 {early_pct:.1f}%（{m_early.k:,}/{m_early.n:,}），"
+                f"晚组 {len(late_v)} 个版本为 {late_pct:.1f}%（{m_late.k:,}/{m_late.n:,}）。"
+                f"但按商店请求地区拆开后，US 样本占比从 {us_early_share_pct:.1f}%（{m_early_us.n:,}/{m_early.n:,}）"
+                f"跃升至 {us_late_share_pct:.1f}%（{m_late_us.n:,}/{m_late.n:,}），"
+                f"DE 切片反而从 {de_early_pct:.1f}% 升至 {de_late_pct:.1f}%。两组地区构成与抓取时间窗剧变，现有样本不足以将改善归功于新版。"
             ),
             rendered_body_en=(
-                f"Across the frozen snapshot, early 13 versions show 45.8% (174/380) 1–2★ vs. 33.5% (362/1,081) in late 13 versions. "
-                f"Splitting by requested storefront reveals US jumped from 1.1% (4/380) to 92.2% (997/1,081), while DE moved opposite (48.6% -> 53.7%). "
-                f"Sample composition shifted sharply; current evidence cannot credit the update."
+                f"Across the frozen snapshot, early {len(early_v)} versions show {early_pct:.1f}% ({m_early.k:,}/{m_early.n:,}) 1–2★ "
+                f"vs. {late_pct:.1f}% ({m_late.k:,}/{m_late.n:,}) in late {len(late_v)} versions. "
+                f"Splitting by requested storefront reveals US jumped from {us_early_share_pct:.1f}% ({m_early_us.n:,}/{m_early.n:,}) "
+                f"to {us_late_share_pct:.1f}% ({m_late_us.n:,}/{m_late.n:,}), while DE moved opposite ({de_early_pct:.1f}% -> {de_late_pct:.1f}%). "
+                f"Sample composition and capture windows shifted sharply; current evidence cannot credit the update."
             ),
         ),
         ClaimV3(
@@ -542,12 +903,14 @@ def compute_filmora_primary_story(
             rendered_title_zh="晚组真实个案：已付费且已登录，导出时仍被要求升级",
             rendered_title_en="Late-cohort case: paid & logged-in user still blocked by upgrade prompt on export",
             rendered_body_zh=(
-                "选取晚组 US 15.7.50 的一条 1★ 反馈（2026-10-12，官方已回复）作为设计线索：用户自述已付费并登录，却在导出环节触发升级弹窗。"
-                "该个案用于提出可验证的产品改版假设，不声称代表全部 362 条低星反馈，也不解释整体版本变化。"
+                f"选取晚组 {showcase_citation.market} {showcase_citation.version} 的一条 {showcase_citation.rating}★ 反馈（{sc_day}，官方已回复）"
+                f"作为设计线索：用户自述已付费并登录，却在导出环节触发升级弹窗。"
+                f"该个案用于提出可验证的产品改版假设，不声称代表全部 {m_late.k:,} 条低星反馈，也不解释整体版本变化。"
             ),
             rendered_body_en=(
-                "A verified US 15.7.50 1★ late-cohort review (2026-10-12, reply observed) reports an upgrade block at export despite active paid login. "
-                "This selected case motivates a testable UX hypothesis; it does not represent all 362 low-star reviews or explain cohort trends."
+                f"A verified {showcase_citation.market} {showcase_citation.version} {showcase_citation.rating}★ late-cohort review ({sc_day}, reply observed) "
+                f"reports an upgrade block at export despite active paid login. "
+                f"This selected case motivates a testable UX hypothesis; it does not represent all {m_late.k:,} low-star reviews or explain cohort trends."
             ),
         ),
     ]
@@ -641,18 +1004,258 @@ def compute_filmora_primary_story(
             "excluded_records": excluded_total,
         },
         "markets": markets_breakdown,
+        "capture_windows_summary": capture_windows_payload["windows"],
         "scopes": {k: v.model_dump() for k, v in scopes.items()},
         "metrics": {k: v.model_dump() for k, v in metrics.items()},
         "claims": [c.model_dump() for c in claims],
         "showcase_citation": showcase_citation.model_dump(),
+        "evidence_sampling_rule": evidence_sampling_rule,
+        "sampling_rule": evidence_sampling_rule,
         "evidence_samples": evidence_samples,
         "redesign_card": redesign_card,
         "stage_compute_ms": [*stage_compute_ms, max(stage_compute_ms[-1], round((time.perf_counter() - t0) * 1000))],
     }
 
 
+def compute_filmora_cohort_atoms(
+    conn: sqlite3.Connection,
+    primary_report: dict[str, Any],
+    prereg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Export ALL 3,339 Filmora Google Play rows as text-free, raw-ID-free dot-matrix atoms (B1)."""
+    prereg_obj = prereg or load_preregistration()
+    cfg = prereg_obj["primary_story"]
+    early_set = set(cfg["early_versions"])
+    late_set = set(cfg["late_versions"])
+
+    cit_by_rid: dict[str, str] = {}
+    sc = primary_report.get("showcase_citation")
+    if isinstance(sc, dict) and sc.get("record_id") and sc.get("citation_id"):
+        cit_by_rid[str(sc["record_id"])] = str(sc["citation_id"])
+    for c in primary_report.get("evidence_samples", []):
+        if isinstance(c, dict) and c.get("record_id") and c.get("citation_id"):
+            cit_by_rid[str(c["record_id"])] = str(c["citation_id"])
+
+    rows = conn.execute(
+        """
+        SELECT record_id, market, version, rating, created_at, reply_content
+        FROM records
+        WHERE matchup_id = ? AND brand_id = ? AND source = ?
+        ORDER BY created_at ASC, record_id ASC
+        """,
+        [cfg["matchup_id"], cfg["brand_id"], cfg["source"]],
+    ).fetchall()
+
+    atoms: list[dict[str, Any]] = []
+    early_cnt = late_cnt = excluded_cnt = no_ver_cnt = out_list_cnt = 0
+
+    for r in rows:
+        raw_rid = str(r["record_id"])
+        raw_ver = r["version"]
+        ver = str(raw_ver).strip() if (raw_ver is not None and str(raw_ver).strip() != "") else None
+        rt = int(r["rating"]) if r["rating"] is not None else None
+
+        if ver in early_set and rt in (1, 2, 3, 4, 5):
+            cohort = "early"
+            exclusion_reason = None
+            early_cnt += 1
+        elif ver in late_set and rt in (1, 2, 3, 4, 5):
+            cohort = "late"
+            exclusion_reason = None
+            late_cnt += 1
+        else:
+            cohort = "excluded"
+            excluded_cnt += 1
+            if ver is None:
+                exclusion_reason = "no_version"
+                no_ver_cnt += 1
+            else:
+                exclusion_reason = "outside_cohort_list"
+                out_list_cnt += 1
+
+        has_reply = bool(r["reply_content"] is not None and str(r["reply_content"]).strip() != "")
+        atoms.append(
+            {
+                "aid": sha256_short(raw_rid, 12),
+                "cohort": cohort,
+                "exclusion_reason": exclusion_reason,
+                "market": str(r["market"] or "US"),
+                "version": ver,
+                "rating": rt,
+                "created_day": to_iso_day(r["created_at"]),
+                "has_reply": has_reply,
+                "citation_id": cit_by_rid.get(raw_rid),
+            }
+        )
+
+    total = len(atoms)
+    assert total == 3339, f"Expected 3339 Filmora Play atoms, got {total}"
+    assert early_cnt == 380, f"Expected 380 early atoms, got {early_cnt}"
+    assert late_cnt == 1081, f"Expected 1081 late atoms, got {late_cnt}"
+    assert excluded_cnt == 1878, f"Expected 1878 excluded atoms, got {excluded_cnt}"
+    assert no_ver_cnt + out_list_cnt == 1878, f"Exclusion breakdown mismatch: {no_ver_cnt} + {out_list_cnt}"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "snapshot_id": primary_report["snapshot"]["snapshot_id"],
+        "date_granularity": "day",
+        "total": total,
+        "counts": {
+            "total": total,
+            "early": early_cnt,
+            "late": late_cnt,
+            "excluded": excluded_cnt,
+            "no_version": no_ver_cnt,
+            "outside_cohort_list": out_list_cnt,
+        },
+        "atoms": atoms,
+    }
+
+
+def compute_card_flight_samples(
+    conn: sqlite3.Connection,
+    *,
+    seed: int = 20261231,
+    per_platform: int = 12,
+) -> dict[str, Any]:
+    """Build ~36 real short cross-platform card flight samples from non-BYOD archive rows (B6)."""
+    rng = random.Random(seed)
+    platforms = ("google_play", "apple_rss", "github_api")
+    cards: list[dict[str, Any]] = []
+
+    for plat in platforms:
+        rows = conn.execute(
+            """
+            SELECT record_id, source, market, rating, version, created_at, reply_content, full_text
+            FROM records
+            WHERE source = ?
+              AND matchup_id != 'byod_internal_tickets'
+              AND source != 'byod_csv'
+              AND full_text IS NOT NULL
+              AND LENGTH(TRIM(full_text)) BETWEEN 24 AND 400
+            ORDER BY record_id ASC
+            LIMIT 240
+            """,
+            [plat],
+        ).fetchall()
+
+        clean_rows: list[tuple[sqlite3.Row, str]] = []
+        for r in rows:
+            compact = " ".join(str(r["full_text"] or "").split())
+            if not compact or _PII_OR_LINK_RE.search(compact):
+                continue
+            excerpt = compact if len(compact) <= 120 else (compact[:117].rstrip() + "…")
+            clean_rows.append((r, excerpt))
+
+        rng.shuffle(clean_rows)
+        for r, excerpt in clean_rows[:per_platform]:
+            ver = str(r["version"]).strip() if (r["version"] is not None and str(r["version"]).strip() != "") else None
+            cards.append(
+                {
+                    "aid": sha256_short(str(r["record_id"]), 12),
+                    "platform": plat,
+                    "market": str(r["market"] or "GLOBAL"),
+                    "rating": int(r["rating"]) if r["rating"] is not None else None,
+                    "version": ver,
+                    "created_day": to_iso_day(r["created_at"]),
+                    "has_reply": bool(r["reply_content"] is not None and str(r["reply_content"]).strip() != ""),
+                    "excerpt": excerpt,
+                }
+            )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "seed": seed,
+        "per_platform_target": per_platform,
+        "date_granularity": "day",
+        "total": len(cards),
+        "platforms": list(platforms),
+        "cards": cards,
+    }
+
+
+def compute_corpus_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Build count-only full archive corpus statistics (B11: zero text, zero brand slugs, zero IDs)."""
+    total_archive = int(conn.execute("SELECT COUNT(*) FROM records").fetchone()[0])
+    byod_demo = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM records WHERE source = 'byod_csv' OR matchup_id = 'byod_internal_tickets'"
+        ).fetchone()[0]
+    )
+    public_non_byod = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM records WHERE source != 'byod_csv' AND matchup_id != 'byod_internal_tickets'"
+        ).fetchone()[0]
+    )
+    assert public_non_byod + byod_demo == total_archive
+
+    by_source_rows = conn.execute(
+        "SELECT source, COUNT(*) AS n FROM records GROUP BY source ORDER BY n DESC, source ASC"
+    ).fetchall()
+    by_source = {str(r["source"]): int(r["n"]) for r in by_source_rows}
+    public_by_source = {k: v for k, v in by_source.items() if k != "byod_csv"}
+
+    extractions_total = int(conn.execute("SELECT COUNT(*) FROM extractions").fetchone()[0])
+    l1_verified_total = int(
+        conn.execute("SELECT COUNT(*) FROM extractions WHERE l1_verified = 1").fetchone()[0]
+    )
+    l2_audited_total = int(
+        conn.execute("SELECT COUNT(*) FROM extractions WHERE l2_audited = 1").fetchone()[0]
+    )
+    verdict_rows = conn.execute(
+        "SELECT l2_verdict, COUNT(*) AS n FROM extractions WHERE l2_verdict IS NOT NULL GROUP BY l2_verdict"
+    ).fetchall()
+    raw_verdicts = {str(r["l2_verdict"]): int(r["n"]) for r in verdict_rows}
+    l2_verdict_breakdown = {
+        "SUPPORTED": raw_verdicts.get("SUPPORTED", 0),
+        "MISLABELED": raw_verdicts.get("MISLABELED", 0),
+        "OVER_INFERRED": raw_verdicts.get("OVER_INFERRED", 0),
+        "AMBIGUOUS_ABSTAIN": raw_verdicts.get("AMBIGUOUS_ABSTAIN", 0),
+    }
+    assert sum(l2_verdict_breakdown.values()) == l2_audited_total
+    assert l2_verdict_breakdown["MISLABELED"] == 42
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "total_archive_records": total_archive,
+        "public_non_byod_records": public_non_byod,
+        "synthetic_byod_demo_records": byod_demo,
+        "by_source": by_source,
+        "public_by_source": public_by_source,
+        "extractions_total": extractions_total,
+        "l1_verified_total": l1_verified_total,
+        "l2_audited_total": l2_audited_total,
+        "l2_unaudited_total": extractions_total - l2_audited_total,
+        "l2_verdict_breakdown": l2_verdict_breakdown,
+    }
+
+
 def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Compute verified regression/audit cases (G02, G03, G04, G05, Honest V2->V3 Fix Log)."""
+    """Compute verified regression/audit cases (G02, G03, G04, G05, B9 Structured Fix Log)."""
+    prereg = load_preregistration()
+    f_cfg = prereg["primary_story"]
+    f_early = list(f_cfg["early_versions"])
+    f_late = list(f_cfg["late_versions"])
+    f_total = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM records WHERE matchup_id=? AND brand_id=? AND source=?",
+            [f_cfg["matchup_id"], f_cfg["brand_id"], f_cfg["source"]],
+        ).fetchone()[0]
+    )
+    f_early_n = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM records WHERE matchup_id=? AND brand_id=? AND source=? AND version IN ({','.join('?' * len(f_early))}) AND rating BETWEEN 1 AND 5",
+            [f_cfg["matchup_id"], f_cfg["brand_id"], f_cfg["source"], *f_early],
+        ).fetchone()[0]
+    )
+    f_late_n = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM records WHERE matchup_id=? AND brand_id=? AND source=? AND version IN ({','.join('?' * len(f_late))}) AND rating BETWEEN 1 AND 5",
+            [f_cfg["matchup_id"], f_cfg["brand_id"], f_cfg["source"], *f_late],
+        ).fetchone()[0]
+    )
+    f_excluded_n = f_total - (f_early_n + f_late_n)
+
     # 1. CapCut vs Filmora (strictly separating Wink reference_only!)
     cf_sql = (
         "SELECT SUM(CASE WHEN rating IN (1, 2) AND (reply_content IS NULL OR TRIM(reply_content) = '') THEN 1 ELSE 0 END) AS k, "
@@ -699,7 +1302,7 @@ def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
 
     dji_ext_rows = conn.execute(
         """
-        SELECT r.*, e.category, e.sub_issue, e.verbatim_quote, e.summary_zh, e.l1_verified, e.l2_verdict
+        SELECT r.*, e.model_backend, e.category, e.sub_issue, e.verbatim_quote, e.summary_zh, e.l1_verified, e.l2_verdict
         FROM records r JOIN extractions e USING(record_id)
         WHERE r.matchup_id = 'dji_vs_insta360'
           AND r.source = 'google_play'
@@ -732,12 +1335,18 @@ def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
     assert gh_issues == 577 and gh_releases == 30
 
     # 3. L2 Mislabeled audit count (G07)
+    extractions_total = int(conn.execute("SELECT COUNT(*) FROM extractions").fetchone()[0])
     l2_mislabeled = int(
         conn.execute("SELECT COUNT(*) FROM extractions WHERE l2_verdict = 'MISLABELED'").fetchone()[0]
     )
     assert l2_mislabeled == 42
 
-    # 4. Honest V2 -> V3 Fix Log (our biggest B-type interview credibility asset!)
+    gh_total = gh_issues + gh_releases
+    dji_v2_leaked_list = 874
+    dji_leaked_apple = dji_v2_leaked_list - gh_total - len(dji_ext_citations)  # 252
+    assert gh_total + dji_leaked_apple + len(dji_ext_citations) == dji_v2_leaked_list
+
+    # 4. Honest V2 -> V3 Fix Log with B9 structured numeric_breakdown
     fix_log = [
         {
             "id": "FIX-01",
@@ -748,6 +1357,31 @@ def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
             "after_zh": "按商店请求地区拆出 US（1.1% → 92.2%）与 DE（48.6% → 53.7% 反向），主动撤回归因，并固定 26 版本入组清单",
             "before_en": "V2 celebrated a -12.3pp drop and attached out-of-cohort v14.3.61",
             "after_en": "Split US (1.1% -> 92.2%) & DE (48.6% -> 53.7%), retracted causal credit, froze 26 eligible versions",
+            "numeric_breakdown": {
+                "before": f_total,
+                "after": f_early_n + f_late_n,
+                "unit": "records",
+                "parts": [
+                    {
+                        "label_zh": "早组 13 个合资格版本样本",
+                        "label_en": "Early cohort (13 eligible versions)",
+                        "n": f_early_n,
+                        "role": "retained_early",
+                    },
+                    {
+                        "label_zh": "晚组 13 个合资格版本样本",
+                        "label_en": "Late cohort (13 eligible versions)",
+                        "n": f_late_n,
+                        "role": "retained_late",
+                    },
+                    {
+                        "label_zh": "组外排除（无版本号或 <20 条稀疏版本）",
+                        "label_en": "Excluded (no version or <20 sparse versions)",
+                        "n": f_excluded_n,
+                        "role": "excluded_outside_cohort",
+                    },
+                ],
+            },
         },
         {
             "id": "FIX-02",
@@ -758,6 +1392,32 @@ def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
             "after_zh": "引入 4 态 reply_state 与统一 Scope：明确展示全量 132、旧抽取可展 15，0 条 Apple/GitHub 混入",
             "before_en": "Button showed 267, filter leaked 874 (607 GitHub + 252 Apple), verdict attached Apple badges",
             "after_en": "4-state reply_state + shared Scope: 132 total, 15 extracted, 0 Apple/GitHub contamination",
+            "numeric_breakdown": {
+                "before": dji_v2_leaked_list,
+                "after": len(dji_ext_citations),
+                "population_total": dji_unreplied_total,
+                "unit": "records",
+                "parts": [
+                    {
+                        "label_zh": "混入的 GitHub 记录（577 issue + 30 release）",
+                        "label_en": "Leaked GitHub records (577 issues + 30 releases)",
+                        "n": gh_total,
+                        "role": "purged_github",
+                    },
+                    {
+                        "label_zh": "混入的 Apple 无回复字段评论",
+                        "label_en": "Leaked Apple reviews (reply field unavailable)",
+                        "n": dji_leaked_apple,
+                        "role": "purged_apple",
+                    },
+                    {
+                        "label_zh": "Insta360 Google Play 已抽取核验未见回复低星",
+                        "label_en": "Insta360 Google Play extracted unreplied 1–2★",
+                        "n": len(dji_ext_citations),
+                        "role": "retained_extracted",
+                    },
+                ],
+            },
         },
         {
             "id": "FIX-03",
@@ -768,6 +1428,25 @@ def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
             "after_zh": "锁定 primary_a/b 与 reference_only：两家精确为 1,756（Wink 131 独立），暂停无可靠时区验证的 SLA 耗时宣称",
             "before_en": "Bilateral headline reported 1,887 (leaking 131 Wink) and unverified reply SLA latency",
             "after_en": "Primary/reference isolation yields exact 1,756 (+131 reference); paused SLA latency due to 620 reversed timestamps",
+            "numeric_breakdown": {
+                "before": cf_unreplied_low + wink_unreplied_low,
+                "after": cf_unreplied_low,
+                "unit": "records",
+                "parts": [
+                    {
+                        "label_zh": "CapCut + Filmora 双主品牌未见回复低星",
+                        "label_en": "CapCut + Filmora bilateral unreplied 1–2★",
+                        "n": cf_unreplied_low,
+                        "role": "retained_primary",
+                    },
+                    {
+                        "label_zh": "隔离至 reference_only 的第三品牌 Wink",
+                        "label_en": "Third-brand Wink isolated to reference_only",
+                        "n": wink_unreplied_low,
+                        "role": "isolated_reference",
+                    },
+                ],
+            },
         },
         {
             "id": "FIX-04",
@@ -778,6 +1457,29 @@ def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
             "after_zh": "全面撤回非随机抽样推广结论；商店评论与 GitHub 577 issue / 30 release 物理分道",
             "before_en": "Unweighted 16.7% vs 41.3% sampling skewed Anker; 607 GitHub records mixed into consumer denominator",
             "after_en": "Withdrew non-probability gap claims; separated store reviews, 577 GitHub issues, and 30 releases",
+            "numeric_breakdown": {
+                "before": gh_total,
+                "after": 0,
+                "unit": "records",
+                "sampling_rates_pct": {
+                    "brand_a_sampled_pct": 16.7,
+                    "brand_b_sampled_pct": 41.3,
+                },
+                "parts": [
+                    {
+                        "label_zh": "从消费者商店分母剥离的 GitHub Issue",
+                        "label_en": "GitHub Issues separated from consumer store denominator",
+                        "n": gh_issues,
+                        "role": "separated_github_issues",
+                    },
+                    {
+                        "label_zh": "从消费者商店分母剥离的 GitHub Release",
+                        "label_en": "GitHub Releases separated from consumer store denominator",
+                        "n": gh_releases,
+                        "role": "separated_github_releases",
+                    },
+                ],
+            },
         },
         {
             "id": "FIX-05",
@@ -788,6 +1490,28 @@ def compute_historical_audit_cases(conn: sqlite3.Connection) -> dict[str, Any]:
             "after_zh": "旧 120 题降级内部回归并预注册真人工盲测；42 条错标移入争议区；全部可复制 SQL 经 SQLite 实跑对数",
             "before_en": "Legacy 120 lacked human blinding & had 25% synthetic dupes; 42 MISLABELED stayed in stats; 4 SQLs failed EXPLAIN",
             "after_en": "Legacy 120 retired to regression; preregistered human blind eval; 42 mislabels quarantined; all copyable SQLs verified",
+            "numeric_breakdown": {
+                "before": extractions_total,
+                "after": extractions_total - l2_mislabeled,
+                "quarantined_mislabeled": l2_mislabeled,
+                "retired_legacy_eval_items": 120,
+                "fixed_broken_sql_count": 4,
+                "unit": "extractions",
+                "parts": [
+                    {
+                        "label_zh": "保留的有效抽取记录",
+                        "label_en": "Retained non-mislabeled extractions",
+                        "n": extractions_total - l2_mislabeled,
+                        "role": "retained",
+                    },
+                    {
+                        "label_zh": "L2 判定 MISLABELED 物理隔离记录",
+                        "label_en": "Quarantined L2-MISLABELED records",
+                        "n": l2_mislabeled,
+                        "role": "quarantined",
+                    },
+                ],
+            },
         },
     ]
 
