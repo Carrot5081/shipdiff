@@ -1,109 +1,117 @@
+<div align="center">
+
 # ShipDiff
 
-**AI Release & Competitor Evidence Workbench · 把竞品与版本差评，变成可核验的证据**
+**把竞品与版本差评，变成可核验的证据**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab.svg)](engine/pyproject.toml)
 [![React 19 + Vite](https://img.shields.io/badge/Frontend-React%2019%20%2B%20Vite-61dafb.svg)](web/package.json)
-[![MCP 2.x Ready](https://img.shields.io/badge/MCP-stdio%20Read--Only-248a3d.svg)](engine/shipdiff/v3/mcp_server.py)
+[![MCP 2.x Ready](https://img.shields.io/badge/MCP-stdio%20只读工具-248a3d.svg)](engine/shipdiff/v3/mcp_server.py)
 
-> **ShipDiff helps product and business teams verify whether a shift in release sentiment is real — or a sampling illusion — and turns grounded user complaints into testable product redesign hypotheses.**
->
+**简体中文** | [English](README_EN.md)
+
+</div>
+
+---
+
 > **ShipDiff 是一个帮助产品与商业团队复查「版本口碑变化值不值得信」的跨平台 AI 证据审计与改版决策台。**
+>
+> 它先拆穿抽样与时间窗带来的统计假象，再通过逐字验钞与跨模型抽审锁定真实用户痛点，最后落到可交互验证的产品改版假设。
 
 ---
 
-## Why ShipDiff? / 为什么做 ShipDiff？
+## 为什么做 ShipDiff？
 
-Most review-analytics workflows fail in two silent ways:
+企业在用传统应用情报软件或直接把评论丢给大模型写总结时，常踩进两个隐蔽大坑：
 
-1. **Headline traps（统计假象）**: Aggregated star-rating dashboards celebrate a `−12.3 pp` drop in 1–2★ reviews without noticing that storefront composition or capture windows shifted completely (`US` jumped from `1.1%` to `92.2%` while `DE` actually worsened from `48.6%` to `53.7%`).
-2. **LLM summary hallucinations（大模型幻觉）**: Dumping raw reviews into a prompt lets the model miscalculate counts, fabricate quotes not present in the source text, flip negations in translation, or agree with biased premises.
+1. **只看汇总星级折线，容易错误庆功**：表面看到新版本 1–2★ 差评率降了 `12.3 个百分点`，其实可能是因为高活跃市场评论太密、翻页上限只抓到近 100 天，导致美区样本占比从 `1.1%` 激增到 `92.2%`，而同区域德国老用户差评反而从 `48.6%` 涨到了 `53.7%`。
+2. **直接让大模型总结评论，容易产生幻觉**：模型既可能心算错账，也可能编造原文里没有的抱怨、把英文否定词（如 `does not allow`）翻漏或翻反，还会顺着有偏的提问拍马屁。
 
-**ShipDiff decouples deterministic computation from LLM comprehension:**
+**ShipDiff 的核心思路：把「确定性算账」与「大模型理解」彻底解耦。**
 
-- **Deterministic math, never LLM arithmetic**: Every displayed metric is backed by an executable parameterized SQLite query (`?mode=ro`) with exact `(k, n)` assertions and subgroup additivity checks.
-- **L1 Verbatim & Translation Conservation Gate**: Structured micro-batches (`n ≤ 8`), multiset ID alignment, UTF-16 global/local centered slicing (handling quotes past char 160 and Emoji surrogate pairs), negation/currency/version conservation checks, and prompt-injection isolation (`<review>` data boundary).
-- **Cross-Family Dual-Model Audit**: Reviews cited/high-risk/random-control samples across distinct model families (rejecting same-family self-audits), quarantining disagreements into `disputed`, and enforcing `N = A + U + D + E` conservation.
-- **Bounded Review Agent + Local stdio FastMCP**: A single bounded **Review Conclusion Agent** (`get_stat`, `search_evidence`, `verify_quote`; max `3` model turns, `4` tool calls, `15s` wall clock, duplicate-call breaker, deterministic causality prohibition gate) exposed over official `mcp` v2.x stdio transport with read-only `ToolAnnotations`.
-- **Dual-Layer UX (Business Report + Technical Hood)**:
-  - **Daylight Launchpad → Collector Pod**: Search companies/apps, choose compliant official sources (`Google Play`, `App Store`, `GitHub`) or platform-decoupled `BYOD CSV`, toggle `⚡ Fast Demo (~100 rows / ~30s)` vs `🔬 Deep Audit`, and watch real review cards stream into the collector pod.
-  - **View A — Business Report (Default)**: Plain-language executive takeaways, interactive 3-step cohort breakdown, bilingual verified voice cards, clickable 2-state product redesign prototype, and conclusion review.
-  - **View B — Technical Hood (1-Click Toggle)**: 9-module interactive engineering lab covering 3,339-dot matrix dissection, storefront capture-window skew, causality gate tester, UTF-16/Emoji/translation/injection verifier lab, cross-family conservation, Agent pulse & MCP inspector, live SQL recomputation, and preregistered evaluation seal.
+- **不让 AI 碰计算器**：所有核心数字都由只读 SQLite 参数化 SQL 实跑算死，并做分组可加性校验与前端浏览器复算。
+- **不让 AI 手抄原话（L1 逐字验钞）**：`n ≤ 8` 微批抽取 + 多重集 ID 对账 + **UTF-16 全局/局部双偏移居中切窗**（解决长评超 160 字截断与 Emoji 代理对劈裂）+ **译文数字/版本号/币种/否定极性守恒核查** + 恶意指令注入隔离。
+- **跨家族双模型背靠背抽审**：对展示引证、星级文本错位高风险样本与随机对照包，强制由不同模型家族独立复核（拒绝同家族自审），分歧项自动进入 `disputed` 争议区，严格满足 `N = A + U + D + E` 守恒。
+- **有界复查 Agent + 本地 stdio FastMCP**：前半段流水线完全确定性跑死，仅在“复查这句结论”环节放置 1 个有界 Agent（仅 3 个只读工具 `get_stat / search_evidence / verify_quote`，硬上限 ≤3 轮、≤4 次工具、15s 熔断、重复调用拦截与程序级因果禁令），并按官方 `mcp` v2.x 协议封装为本地只读 MCP 服务。
+- **双层产品体验（人话商业报告 + 一键掀开技术引擎盖）**：
+  - **日光大搜索启动台 → 关灯飞卡收集舱**：支持选择官方合规平台（`Google Play / App Store / GitHub`）或导入企业合规导出的社媒/工单 `BYOD CSV`，切换 `⚡ 现场快速 Demo（~100 条 · 约 30 秒）` 与 `🔬 深度全量审计`。
+  - **默认「商业报告视图」**：零代码黑话，3 秒看懂体检结论、3 步地区/时间窗拆解、中英对照核验原声、可点击两态产品改版原型与当面追问复查。
+  - **一键切换「技术引擎盖视图」**：展开 9 大互动工程实验室（3,339 点阵 5 拍拆解、三商店时间窗断层、因果闸门测试、UTF-16/Emoji/译文/注入 5 合 1 验钞、双模型抽审守恒、Agent 脉冲图与 FastMCP、点数字重算 SQL、60 封盲测封条与历史排雷账本）。
 
 ---
 
-## Architecture / 系统架构
+## 系统架构
 
 ```mermaid
 flowchart TD
-    A["Launchpad: Official Sources (Play / App Store / GitHub) + Compliant BYOD CSV"] --> B["Isolated Run Snapshot (Read-Only Archive / Per-Run WAL SQLite)"]
-    B --> C["Deterministic Stats Engine (Parameterized SQL + Capture-Window & Scope Guards)"]
-    B --> D["OpenAICompatPort (Probe + Micro-Batch n<=8 + BudgetGuard)"]
-    D --> E["L1 Verifier (UTF-16 Centered Slice + Translation Conservation + Injection Guard)"]
-    E --> F["Cross-Family Audit (Cited + High-Risk + Random Control -> N=A+U+D+E)"]
-    C --> G["Whitelist Static Exporter (public_safe / local_interview + Penetration Scan)"]
+    A["启动台：官方合规源 (Play / App Store / GitHub) + BYOD 合规 CSV"] --> B["隔离运行快照 (只读归档库 / 独立 WAL SQLite)"]
+    B --> C["确定性统计引擎 (参数化 SQL + 时间窗与范围闸门)"]
+    B --> D["单一 OpenAICompatPort (能力探针 + 微批 n<=8 + 预算锁)"]
+    D --> E["L1 逐字验钞门 (UTF-16 居中切窗 + 译文守恒 + 注入隔离)"]
+    E --> F["跨家族双模型抽审 (引证 + 高风险 + 随机对照 -> N=A+U+D+E)"]
+    C --> G["白名单静态导出器 (public_safe / local_interview + 私有标记穿透扫描)"]
     F --> G
-    C --> H["3 Read-Only Tools (get_stat / search_evidence / verify_quote)"]
-    H --> I["Bounded Review Agent (<=3 Turns / <=4 Tools / 15s / Causal Gate)"]
-    H --> J["Local stdio FastMCP Server (Claude / Codex / Antigravity)"]
-    G --> K["Dual-Layer Web UI (Business Report + Technical Hood)"]
+    C --> H["3 个严格只读工具 (get_stat / search_evidence / verify_quote)"]
+    H --> I["有界复查 Agent (<=3轮 / <=4工具 / 15s / 确定性因果禁令)"]
+    H --> J["本地 stdio FastMCP 服务 (Claude / Codex / Antigravity)"]
+    G --> K["双层前端工作台 (默认人话商业报告 + 一键掀开技术引擎盖)"]
     I --> K
 ```
 
 ---
 
-## Verified Forensic Findings (Real Snapshot Highlights) / 真实数据排雷实证
+## 真实数据排雷实证（全部可复算）
 
-All numbers below are deterministically recomputable against the frozen read-only archive snapshot (and covered by `engine/tests/test_v3_gates.py`):
+以下数据均基于冻结只读历史快照确定性复算得出，并由 [engine/tests/test_v3_gates.py](engine/tests/test_v3_gates.py) 全量自动化门禁回归覆盖：
 
-| Case | Surface Illusion / Bug Found | Root Cause & Deterministic Fix |
+| 真实案例 | 表面假象 / 发现的口径漏洞 | 根因定位与确定性修复 |
 | :--- | :--- | :--- |
-| **Filmora Version Cohort** | 1–2★ share dropped `45.8% → 33.5%` (`−12.3 pp`) across 26 eligible versions (`1,461` rows) | Same page cap spanned **100 days** in `US` vs **2.3 yrs** in `DE` & **10.9 yrs** in `JP`; `US` share jumped `1.1% (4/380) → 92.2% (997/1,081)` while `DE` worsened `48.6% → 53.7%`. Premature credit **retracted**. |
-| **CapCut vs Filmora** | Bilateral unreplied low-star total reported `1,887` with reply SLA latency claims | Isolated `131` third-brand (`Wink`) rows → exact bilateral **`1,756`**; suspended SLA latency after catching `620` reversed Google Play reply timestamps (`replied_at < created_at`). |
-| **DJI vs Insta360** | Conflicting unreplied low-star counts (`132 / 267 / 874 / 15`) mixing SDK & store populations | Separated GitHub (`577` issues + `30` releases) and Apple RSS from Google Play → unified **`132` Play total / `15` extracted** with zero cross-population leakage. |
-| **Honest Evaluation Policy** | Legacy 120-item benchmark mixed synthetic BYOD rows & lacked blind human IAA | Retired legacy `0.7917` F1 to internal regression only; froze **`20 dev + 40 blind`** disjoint real-store evaluation split (`engine/eval/v3_preregistration.json`) with **zero fabricated accuracy claims** prior to independent human coding. |
-| **Product Redesign Hypothesis** | Late-cohort `US` `15.7.50` 1★ verified feedback: paid & logged-in user blocked on export | Converted into clickable 2-state entitlement diagnostic prototype (*"Why am I blocked when I already paid?"*) with 3 safe recovery paths & usability validation metrics (explicitly marked *untested hypothesis*). |
+| **Filmora 版本口碑复盘** | 26 个合资格版本（`1,461` 条）汇总 1–2★ 低星率由 `45.8% → 33.5%`（`−12.3 pp`） | 同样翻页上限在美区仅回溯 **100 天**、德区 **2.3 年**、日区 **10.9 年**；美区占比从 `1.1% (4/380)` 飙升至 `92.2% (997/1,081)`，而德区切片反向升高 `48.6% → 53.7%`。系统**主动撤回**“归功于新版”结论。 |
+| **CapCut vs Filmora** | 双品牌未回复低星总数曾报 `1,887` 条，并包含回复时效 SLA 断言 | 物理隔离混入的第三品牌 `Wink` `131` 条 → 精确双品牌 **`1,756`** 条；定位 `620` 条 Google Play 逆序回复时间戳（`replied_at < created_at`）后熔断暂停 SLA 耗时宣称。 |
+| **DJI vs Insta360** | 未回复低星在统计、按钮、筛选与证据间出现 `132 / 267 / 874 / 15` 四口径打架 | 将 GitHub（`577` issue + `30` release）与 Apple RSS 从 Google Play 消费者分母彻底隔离 → 统一为 **`132` Play 全量 / `15` 已抽取**，零跨人群混入。 |
+| **诚实评测与错标隔离** | 旧版 120 题评测含 30 条合成 BYOD 且缺双人盲标一致率 κ | 主动退役旧 `0.7917` F1 仅作内部回归；移出 `42` 条 L2 错标记录；预注册冻结 **`20 开发 + 40 盲测`** 真实无泄漏人工盲测集（[v3_preregistration.json](engine/eval/v3_preregistration.json)），独立盲标完成前**绝不公布虚假人工准确率**。 |
+| **产品改版假设原型** | 晚组美区 `15.7.50` 1★ 核验原评：用户已付费登录，导出时仍被弹窗要求升级 | 转化为可点击的两态导出权益诊断原型《为什么我已经付费，却还不能导出？》+ 3 条免重复付费安全出口与可用性验证指标（显式标注*待验证设计假设*）。 |
 
 ---
 
-## Quick Start (Run Locally with Your Own API Key) / 本地一键运行
+## 本地一键运行（零托管 Token 消耗）
 
-> **Zero Hosted Token Burn**: Public static builds run 100% offline with zero visitor API calls. To run live discovery, `⚡ 30s Fast Demo`, or live LLM extraction/review locally, clone this repo and supply your own OpenAI-compatible API key (`DEEPSEEK_API_KEY` or `DASHSCOPE_API_KEY`).
+> **设计原则**：公网作品集静态产物 100% 离线运行、零游客 API 费用。如需在本地对任意竞品运行实时发现、`⚡ 30秒快速 Demo` 或真实大模型抽取/复查，请克隆仓库并在本机配置你自己的 OpenAI 兼容 API Key（如 `DEEPSEEK_API_KEY` 或 `DASHSCOPE_API_KEY`）。
 
-### 1. Backend Engine & Local Live SSE Server (`127.0.0.1:8787`)
+### 1. 启动后端引擎与本机实时 SSE 服务（仅监听 `127.0.0.1:8787`）
 
 ```bash
 cd engine
-uv sync --extra dev          # or: python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+uv sync --extra dev          # 或: python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
-# Optional: configure your own OpenAI-compatible LLM key for live extraction/review
+# 可选：配置你自己的大模型 Key 用于本机实时抽取与 Agent 复查
 export DEEPSEEK_API_KEY="your-key"
 # export DASHSCOPE_API_KEY="your-qwen-key"
 
-# Pre-flight health check
+# 运行前自检
 uv run shipdiff doctor-v3
 
-# Start loopback-only local live demo server (127.0.0.1:8787)
+# 启动仅本机回环访问的实时 Demo HTTP/SSE 服务
 uv run shipdiff serve-v3 --port 8787
 ```
 
-### 2. Frontend Workbench (`React 19 + Vite`)
+### 2. 启动前端工作台（React 19 + Vite）
 
 ```bash
 cd web
 npm install
-npm run dev                  # auto-detects local 127.0.0.1:8787 or runs offline static mode
+npm run dev                  # 自动探测本机 127.0.0.1:8787；未启动后端时自动进入离线模式
 ```
 
-### 3. Local stdio MCP Server (Connect from Claude Code / Codex / Antigravity)
+### 3. 启动本地 stdio MCP 服务（接入 Claude Code / Codex / Antigravity）
 
 ```bash
 cd engine
 uv run shipdiff mcp-v3
 ```
 
-Example MCP client config:
+MCP 客户端配置示例：
 
 ```json
 {
@@ -116,61 +124,62 @@ Example MCP client config:
 }
 ```
 
-Exposes strictly 3 read-only tools (`readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`):
-- `get_stat(metric_id, group_by)`
-- `search_evidence(scope_id, market, version, rating_max, keywords, limit)`
-- `verify_quote(citation_id, revision, candidate_text)`
+仅暴露 3 个带只读安全注解（`readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false`）的工具：
+- `get_stat(metric_id, group_by)`：查询锁定快照内的整数计数、组成与限制码（禁止任意 SQL）
+- `search_evidence(scope_id, market, version, rating_max, keywords, limit)`：先过滤再分页的精确版本与关键词检索
+- `verify_quote(citation_id, revision, candidate_text)`：UTF-16 锚点与修订号确定性核验（不泄漏越界相邻原文）
 
-### 4. Run Automated Verification Suite
+### 4. 运行自动化门禁测试
 
 ```bash
-# Backend gates (52 tests: stats, L1 UTF-16, audit, eval, live SSE server, stdio MCP)
+# 后端 52 项测试（统计口径、UTF-16、双模型抽审、盲测评测、实时 SSE 服务、stdio MCP 握手）
 cd engine && uv run pytest -q
 
-# Frontend gates (UTF-16/Emoji, G09 anti-bleed, G10 exact version, G11 stream safety, dual-layer UX)
+# 前端测试（UTF-16/Emoji、防串案 G09、精确版本 G10、乱序流安全 G11、双层商业/技术视图）
 cd web && npm test
 ```
 
 ---
 
-## Repository Structure / 目录结构
+## 目录结构
 
 ```text
 shipdiff/
 ├── engine/
 │   ├── shipdiff/
-│   │   ├── cli.py                 # Typer CLI (serve-v3, export-v3, run-fresh-v3, eval-v3, mcp-v3, doctor-v3)
-│   │   ├── fetchers/              # Official Apple RSS, Google Play, GitHub API & BYOD CSV adapters
+│   │   ├── cli.py                 # Typer CLI（serve-v3 / export-v3 / run-fresh-v3 / eval-v3 / mcp-v3 / doctor-v3）
+│   │   ├── fetchers/              # 官方 Apple RSS、Google Play、GitHub API 与 BYOD CSV 适配器
 │   │   └── v3/
-│   │       ├── contracts.py       # Strict Pydantic V3 schemas & taxonomy v1.1
-│   │       ├── stats_engine.py    # Read-only SQLite deterministic cohort & SQL verifier
-│   │       ├── verifier_v3.py     # UTF-16 centered slicing, translation conservation & injection guard
-│   │       ├── model_port.py      # Single OpenAICompatPort, capability probe, BudgetGuard & WAL store
-│   │       ├── audit_v3.py        # Cross-family dual-model audit & N=A+U+D+E conservation
-│   │       ├── eval_v3.py         # Preregistered blind-sheet exporter & Cohen's kappa evaluator
-│   │       ├── tools_and_agent.py # 3 read-only tools + bounded ReviewConclusionAgent
-│   │       ├── mcp_server.py      # Official mcp 2.x stdio FastMCP server
-│   │       ├── exporter.py        # Atomic whitelist bundle exporter + penetration scanner
-│   │       ├── gates_reporter.py  # Measured pytest release-gate exporter
-│   │       └── live_server.py     # Loopback-only 127.0.0.1 HTTP/SSE Live Demo server
+│   │       ├── contracts.py       # 严格 Pydantic V3 契约与 taxonomy v1.1
+│   │       ├── stats_engine.py    # 只读 SQLite 确定性分层统计与 SQL 实跑校验
+│   │       ├── verifier_v3.py     # UTF-16 居中切窗、译文守恒与指令注入隔离
+│   │       ├── model_port.py      # 单一 OpenAICompatPort、能力探针、预算锁与 WAL 运行库
+│   │       ├── audit_v3.py        # 跨家族双模型抽审与 N=A+U+D+E 守恒
+│   │       ├── eval_v3.py         # 预注册盲标表导出与 Cohen's κ 评测器
+│   │       ├── tools_and_agent.py # 3 只读工具与有界 ReviewConclusionAgent
+│   │       ├── mcp_server.py      # 官方 mcp 2.x stdio FastMCP 服务
+│   │       ├── exporter.py        # 白名单原子导出器与私有标记穿透扫描
+│   │       ├── gates_reporter.py  # 真实 pytest 门禁报告导出
+│   │       └── live_server.py     # 仅回环 127.0.0.1 的实时 Demo HTTP/SSE 服务
 │   ├── eval/v3_preregistration.json
 │   └── tests/test_v3_gates.py
 ├── web/
-│   └── src/v3/                    # Launchpad, CollectorPod, BusinessReportView, TechHoodView & Labs
+│   └── src/v3/                    # 日光启动台、飞卡收集舱、默认商业报告与技术引擎盖 9 实验室
 ├── DATA_SOURCES_VERIFIED.yaml
+├── README_EN.md
 └── LICENSE
 ```
 
 ---
 
-## Data Compliance & Privacy / 数据合规与隐私边界
+## 数据合规与诚实边界声明
 
-- **No scraped corpora or local databases are committed to Git** (`.gitignore` excludes `*.sqlite`, `raw/`, `runs/`, `private/`, `blind_sheets/`, and generated static data shards).
-- **Platform-decoupled by design**: Live connectors strictly use public store / GitHub endpoints (no anti-bot bypass or unauthorized social scraping). Teams analyzing Xiaohongshu, Douyin, X, or internal tickets can feed compliantly exported CSVs via the isolated `BYOD` pipeline without touching archival data.
-- **Explicit honesty boundaries**: Offline playback vs live inference, fixture contract drills vs live LLM runs, and unverified UX redesign hypotheses are always visibly labeled.
+- **仓库零语料入库**：`.gitignore` 严格排除 `*.sqlite`、`raw/`、`runs/`、`private/`、`blind_sheets/` 与含评论片段的静态生成包。
+- **数据源解耦与合规边界**：在线直连仅采用公开商店与 GitHub 官方入口（不绕过反爬验证码、不违规抓取社媒）。需分析小红书、抖音、X 或客服工单时，可通过隔离的 `BYOD CSV` 通道导入合规导出数据，复用同一套 AI 核验引擎。
+- **绝对诚实标识**：离线历史回放与本机实时抓取、Fixture 契约演练与真实模型推理、待验证设计假设与实测业务指标，在代码中与界面上均严格区分标注。
 
 ---
 
-## License
+## 开源协议
 
 MIT © [SHANG Xu (Carrot5081)](https://github.com/Carrot5081)
