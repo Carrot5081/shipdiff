@@ -29,12 +29,17 @@ web/dist/
 web/dist-public/
 web/node_modules/
 
-# Internal working review notes (non-OSS)
+# Internal working review notes & standalone prototypes (non-OSS)
 CLAUDE_V3_PROPOSAL.md
 CLAUDE_V3_REDTEAM_REVIEW.md
+CLAUDE_V3_FRONTEND_DESIGN.md
 CODEX_V3_REDTEAM_REVIEW.md
 V3_AGENT_BRAINSTORM_BRIEF.md
 V3_FULL_REVIEW_PACKAGE_FOR_CLAUDE.md
+PROJECT_SPEC.md
+V2_APPLE_UX_REDESIGN.md
+V3_FINAL_PRODUCT_SPEC.md
+prototype-v3-motion/
 
 # OS / Misc
 .DS_Store
