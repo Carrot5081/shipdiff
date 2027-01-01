@@ -1,10 +1,30 @@
-export type V3TabId = 'story' | 'review' | 'evidence' | 'audit';
-export type V3Lang = 'zh' | 'en';
-export type V3Theme = 'light' | 'dark';
-export type V3ExpMode = 'reader' | 'engineer';
-export type V3Visibility = 'private' | 'local_interview' | 'public_safe';
+export type PlatformId = 'google_play' | 'apple_rss' | 'github_api';
+export type BattleId = 'filmora' | 'capcut_vs_filmora' | 'dji_vs_insta360' | 'live_run';
+export type FrozenBattleId = 'filmora' | 'capcut_vs_filmora' | 'dji_vs_insta360';
+export type CategoryId = 'cohort' | 'paywall' | 'stability' | 'all_low';
+export type RunModeId = 'fast_demo' | 'deep_audit';
+export type DashLayer = 'business' | 'tech';
+export type AppStage = 'launchpad' | 'capture' | 'dashboard';
 export type ReplyState = 'observed' | 'not_seen_at_capture' | 'unavailable' | 'unknown';
 export type SupportStatus = 'supported' | 'narrow_scope' | 'insufficient_retract' | 'unverified';
+export type V3Visibility = 'private' | 'local_interview' | 'public_safe';
+
+export type TechTileId =
+  | 'hero'
+  | 'window'
+  | 'gate'
+  | 'proof'
+  | 'audit'
+  | 'agent'
+  | 'sql'
+  | 'redesign'
+  | 'ledger';
+
+export interface ManifestFileEntry {
+  file: string;
+  sha256: string;
+  bytes: number;
+}
 
 export interface V3Manifest {
   schema_version: string;
@@ -16,8 +36,27 @@ export interface V3Manifest {
   cutoff_utc: string;
   real_duration_ms: number;
   replay_duration_ms: number;
+  measured_compute_ms?: number;
+  measured_story_compute_ms?: number;
+  choreographed_replay_duration_ms?: number;
   allowed_features: string[];
-  files: Record<string, { file: string; sha256: string; bytes: number }>;
+  files: {
+    primary_report: ManifestFileEntry;
+    replay_events: ManifestFileEntry;
+    review_presets: ManifestFileEntry;
+    historical_audit: ManifestFileEntry;
+    canary_test_run: ManifestFileEntry;
+    eval_v3: ManifestFileEntry;
+    cohort_atoms: ManifestFileEntry;
+    capture_windows: ManifestFileEntry;
+    mcp_transcript: ManifestFileEntry;
+    tool_golden_cases: ManifestFileEntry;
+    card_flight_samples: ManifestFileEntry;
+    gates_report: ManifestFileEntry;
+    corpus_stats: ManifestFileEntry;
+    sql_projection?: ManifestFileEntry;
+    [key: string]: ManifestFileEntry | undefined;
+  };
 }
 
 export interface SnapshotV3 {
@@ -99,7 +138,10 @@ export interface CitationV3 {
   ai_translation_zh: string | null;
   ai_summary_zh?: string | null;
   cohort?: 'early' | 'late';
+  rating_bucket?: string;
   translation_status: 'verified_ai' | 'unverified_fallback' | 'not_needed' | 'stale_invalidated';
+  translation_source?: string;
+  translation_provenance?: string;
   translation_flags: string[];
   category: string | null;
   sub_issue: string | null;
@@ -124,6 +166,20 @@ export interface ClaimV3 {
   rendered_body_en: string;
 }
 
+export interface RedesignCardStateV3 {
+  id: string;
+  badge_zh: string;
+  badge_en: string;
+  headline_zh: string;
+  headline_en: string;
+  account_summary_zh?: string;
+  account_summary_en?: string;
+  blocker_items_zh?: string[];
+  blocker_items_en?: string[];
+  actions_zh?: { id: string; label: string; when: string; kind: string }[];
+  actions_en?: { id: string; label: string; when: string; kind: string }[];
+}
+
 export interface RedesignCardV3 {
   card_id: string;
   status: string;
@@ -134,19 +190,7 @@ export interface RedesignCardV3 {
   trigger_citation_id: string;
   hypotheses_zh: string[];
   hypotheses_en: string[];
-  states: {
-    id: string;
-    badge_zh: string;
-    badge_en: string;
-    headline_zh: string;
-    headline_en: string;
-    account_summary_zh?: string;
-    account_summary_en?: string;
-    blocker_items_zh?: string[];
-    blocker_items_en?: string[];
-    actions_zh?: { id: string; label: string; when: string; kind: string }[];
-    actions_en?: { id: string; label: string; when: string; kind: string }[];
-  }[];
+  states: RedesignCardStateV3[];
   verification_plan: {
     tasks_zh: string[];
     tasks_en: string[];
@@ -155,6 +199,21 @@ export interface RedesignCardV3 {
     success_metrics_en: string[];
     guardrail_metrics_en: string[];
   };
+}
+
+export interface SamplingRuleV3 {
+  method: string;
+  seed: number;
+  target_total: number;
+  actual_total: number;
+  strata_axes: string[];
+  rating_buckets: string[];
+  excludes_l2_mislabeled: boolean;
+  by_rating_bucket: Record<string, number>;
+  by_cohort: Record<string, number>;
+  by_market: Record<string, number>;
+  note_zh: string;
+  note_en: string;
 }
 
 export interface PrimaryReportV3 {
@@ -174,12 +233,23 @@ export interface PrimaryReportV3 {
     excluded_records: number;
   };
   markets: MarketBreakdownV3[];
-  scopes: Record<string, { scope_id: string; excluded_count: number; excluded_reason_zh: string; excluded_reason_en: string; versions: string[] }>;
+  scopes: Record<
+    string,
+    {
+      scope_id: string;
+      excluded_count: number;
+      excluded_reason_zh: string;
+      excluded_reason_en: string;
+      versions: string[];
+    }
+  >;
   metrics: Record<string, MetricV3>;
   claims: ClaimV3[];
   showcase_citation: CitationV3;
+  evidence_sampling_rule?: SamplingRuleV3;
   evidence_samples: CitationV3[];
   redesign_card: RedesignCardV3;
+  stage_compute_ms?: number[];
 }
 
 export interface ReplayEventV3 {
@@ -191,6 +261,15 @@ export interface ReplayEventV3 {
   compressed_wait_ms: number;
   type: string;
   payload: Record<string, unknown>;
+}
+
+export interface ReviewTraceStepV3 {
+  step: number;
+  tool: string;
+  args: Record<string, unknown>;
+  summary_zh: string;
+  summary_en: string;
+  ok: boolean;
 }
 
 export interface ReviewPresetV3 {
@@ -206,14 +285,7 @@ export interface ReviewPresetV3 {
   summary_en: string;
   limitation_codes: string[];
   verified_citation_ids: string[];
-  trace: {
-    step: number;
-    tool: string;
-    args: Record<string, unknown>;
-    summary_zh: string;
-    summary_en: string;
-    ok: boolean;
-  }[];
+  trace: ReviewTraceStepV3[];
   turns_used: number;
   tool_calls_used: number;
   elapsed_ms: number;
@@ -319,6 +391,181 @@ export interface EvalV3 {
   };
 }
 
+export interface CohortAtomV3 {
+  aid: string;
+  cohort: 'early' | 'late' | 'excluded';
+  exclusion_reason: string | null;
+  market: 'US' | 'DE' | 'JP' | string;
+  version: string | null;
+  rating: number;
+  created_day: string;
+  has_reply: boolean;
+  citation_id: string | null;
+}
+
+export interface CohortAtomsFileV3 {
+  schema_version: string;
+  snapshot_id: string;
+  date_granularity: string;
+  total: number;
+  counts: {
+    total: number;
+    early: number;
+    late: number;
+    excluded: number;
+    no_version: number;
+    outside_cohort_list: number;
+  };
+  atoms: CohortAtomV3[];
+}
+
+export interface CaptureWindowEntryV3 {
+  market: string;
+  locale: string;
+  target: string;
+  fetched_count: number;
+  stopped_reason: string;
+  started_at: string;
+  finished_at: string;
+  earliest_created_at: string;
+  latest_created_at: string;
+  lookback_days: number;
+  span_days: number;
+  early_n: number;
+  late_n: number;
+  excluded_n: number;
+}
+
+export interface CaptureWindowsFileV3 {
+  schema_version: string;
+  snapshot_id: string;
+  cutoff_utc: string;
+  limitation_code: string;
+  date_granularity: string;
+  windows: CaptureWindowEntryV3[];
+  by_market: Record<string, CaptureWindowEntryV3>;
+  root_cause_note_zh: string;
+  root_cause_note_en: string;
+}
+
+export interface CardFlightSampleV3 {
+  aid: string;
+  platform: PlatformId;
+  market: string;
+  rating: number | null;
+  version: string | null;
+  created_day: string | null;
+  has_reply: boolean;
+  excerpt: string;
+}
+
+export interface CardFlightSamplesFileV3 {
+  schema_version: string;
+  seed: number;
+  per_platform_target: number;
+  date_granularity: string;
+  total: number;
+  platforms: PlatformId[];
+  cards: CardFlightSampleV3[];
+}
+
+export interface McpToolDefV3 {
+  name: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
+}
+
+export interface McpRoundtripV3 {
+  step: number;
+  label: string;
+  method: string;
+  tool_name?: string | null;
+  request?: Record<string, unknown>;
+  response?: Record<string, unknown>;
+  parsed_tool_output?: Record<string, unknown>;
+}
+
+export interface McpTranscriptV3 {
+  schema_version: string;
+  server_name: string;
+  protocol: string;
+  transport: string;
+  snapshot_id: string;
+  cli_command: string;
+  client_config: Record<string, unknown>;
+  measured_capture_ms: number;
+  tools: McpToolDefV3[];
+  roundtrips: McpRoundtripV3[];
+  messages: { seq: number; direction: string; message: Record<string, unknown> }[];
+}
+
+export interface ToolGoldenCasesV3 {
+  schema_version: string;
+  snapshot_id: string;
+  search_domain: string;
+  search_pool_size: number;
+  case_count: number;
+  cases: {
+    id: string;
+    tool: string;
+    args: Record<string, unknown>;
+    expected_result: Record<string, unknown>;
+  }[];
+}
+
+export interface GateTestCaseV3 {
+  name: string;
+  classname: string;
+  status: string;
+  duration_ms: number;
+  gate_id: string;
+  gate_ids: string[];
+}
+
+export interface GatesReportV3 {
+  schema_version: string;
+  status: string;
+  is_measured_run: boolean;
+  all_passed: boolean;
+  pytest_exit_code: number;
+  git_commit: string;
+  executed_at_utc: string;
+  total_tests: number;
+  passed_tests: number;
+  failed_tests: number;
+  skipped_tests: number;
+  total_duration_ms: number;
+  note_zh: string;
+  note_en: string;
+  cases: GateTestCaseV3[];
+}
+
+export interface CorpusStatsV3 {
+  schema_version: string;
+  total_archive_records: number;
+  public_non_byod_records: number;
+  synthetic_byod_demo_records: number;
+  by_source: Record<string, number>;
+  public_by_source: Record<string, number>;
+  extractions_total: number;
+  l1_verified_total: number;
+  l2_audited_total: number;
+  l2_unaudited_total: number;
+  l2_verdict_breakdown: Record<string, number>;
+}
+
+export interface IntegrityRecordV3 {
+  key: string;
+  file: string;
+  expectedSha256: string;
+  actualSha256Prefix: string | null;
+  bytes: number;
+  verified: boolean | 'unavailable';
+  elapsedMs: number;
+}
+
 export interface LoadedV3Bundle {
   manifest: V3Manifest;
   primaryReport: PrimaryReportV3;
@@ -327,4 +574,176 @@ export interface LoadedV3Bundle {
   historicalAudit: HistoricalAuditV3;
   canaryTestRun: CanaryTestRunV3;
   evalV3: EvalV3;
+  cohortAtoms: CohortAtomsFileV3;
+  captureWindows: CaptureWindowsFileV3;
+  mcpTranscript: McpTranscriptV3;
+  toolGoldenCases: ToolGoldenCasesV3;
+  cardFlightSamples: CardFlightSamplesFileV3;
+  gatesReport: GatesReportV3;
+  corpusStats: CorpusStatsV3;
+  integrity: IntegrityRecordV3[];
+}
+
+// --- Live Server (`127.0.0.1:8787`) contracts ---
+
+export interface LiveHealth {
+  ok: boolean;
+  service: string;
+  bind_policy: string;
+  archive_sqlite_ready: boolean;
+  llm_keys_configured: {
+    deepseek: boolean;
+    qwen_dashscope: boolean;
+    any_live_llm: boolean;
+  };
+  platforms: PlatformId[];
+  modes: RunModeId[];
+}
+
+export interface DiscoverCandidate {
+  platform: PlatformId;
+  target_id: string;
+  name: string;
+  developer?: string;
+  rating?: number | null;
+  rating_count?: number | null;
+  stars?: number | null;
+  description?: string | null;
+  url?: string;
+  country?: string;
+  lang?: string;
+}
+
+export interface DiscoverResponse {
+  ok: boolean;
+  query: string;
+  requires_user_confirmation: boolean;
+  candidates: DiscoverCandidate[];
+  platform_status: Record<
+    string,
+    { ok: boolean; count: number; error: string | null; elapsed_ms: number }
+  >;
+}
+
+export interface LiveTargetSpec {
+  platform: PlatformId;
+  target_id: string;
+  name: string;
+  country?: string;
+  lang?: string;
+}
+
+export interface StartLiveRunRequest {
+  company_query: string;
+  targets: LiveTargetSpec[];
+  focus_topic: string;
+  mode: RunModeId;
+  use_fixture?: boolean;
+}
+
+export interface StartLiveRunResponse {
+  ok: boolean;
+  run_id: string;
+  status: string;
+  mode: RunModeId;
+  is_fast_demo: boolean;
+  sample_cap: number;
+  extract_cap: number;
+  use_fixture: boolean;
+  input_origin: string;
+  caveat_zh: string;
+  caveat_en: string;
+  events_url: string;
+  review_url: string;
+}
+
+export interface StreamEventV3 {
+  schema_version?: string;
+  run_id?: string;
+  seq: number;
+  elapsed_ms?: number;
+  real_elapsed_ms?: number;
+  compressed_wait_ms?: number;
+  type: string;
+  payload: Record<string, unknown>;
+}
+
+export interface LiveCardEvent {
+  aid: string;
+  platform: PlatformId;
+  target_id: string;
+  market: string;
+  rating: number | null;
+  version: string | null;
+  created_day: string | null;
+  has_reply: boolean;
+  excerpt: string;
+  ingested_so_far: number;
+  sample_cap: number;
+}
+
+export interface LiveStatsChecked {
+  total_ingested: number;
+  rated_count: number;
+  low_star_k: number;
+  low_star_rate: number | null;
+  by_platform: Record<
+    string,
+    { count: number; rated_count: number; low_star_k: number; low_star_rate: number | null }
+  >;
+  by_market: Record<
+    string,
+    { count: number; rated_count: number; low_star_k: number; low_star_rate: number | null }
+  >;
+  capture_windows: {
+    platform: string;
+    market: string;
+    target: string;
+    count: number;
+    earliest_created_at: string | null;
+    latest_created_at: string | null;
+    lookback_days: number | null;
+    stopped_reason: string;
+  }[];
+  window_warnings: string[];
+  target_errors?: { platform: string; target_id: string; error: string }[];
+}
+
+export interface LiveExtractionItem {
+  aid: string;
+  platform: string;
+  market: string;
+  rating: number | null;
+  version: string | null;
+  decision: string;
+  category: string | null;
+  sub_issue: string | null;
+  verbatim_quote: string | null;
+  segment_text: string | null;
+  local_utf16_range: [number, number] | null;
+  l1_verified: boolean;
+  l1_error: string | null;
+  is_live_model: boolean;
+  extraction_mode: string;
+  honest_degradation_note_zh?: string;
+}
+
+export interface LiveReviewResponse {
+  ok: boolean;
+  run_id: string;
+  snapshot_id: string;
+  question?: string;
+  execution_mode?: 'agent_live' | 'auto_recompute';
+  execution_label_zh?: string;
+  verdict: SupportStatus;
+  verdict_label_zh: string;
+  summary_zh: string;
+  limitation_codes?: string[];
+  verified_citation_ids?: string[];
+  trace?: ReviewTraceStepV3[];
+  turns_used?: number;
+  tool_calls_used?: number;
+  elapsed_ms?: number;
+  guardrails_triggered?: string[];
+  outcome?: Record<string, unknown>;
 }

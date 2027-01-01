@@ -1,319 +1,404 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { MonitorPlay, Moon, Sun, AlertCircle, RotateCcw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  CitationV3,
+  AppStage,
+  BattleId,
+  CategoryId,
+  DashLayer,
+  FrozenBattleId,
+  LiveHealth,
+  LiveTargetSpec,
   LoadedV3Bundle,
-  MetricV3,
-  V3ExpMode,
-  V3Lang,
-  V3TabId,
-  V3Theme,
+  PlatformId,
+  RunModeId,
+  TechTileId,
 } from './v3/types';
 import { loadV3Bundle } from './v3/dataLoaderV3';
-import { StoryView } from './v3/components/StoryView';
-import { ReviewConclusionView } from './v3/components/ReviewConclusionView';
-import { EvidenceExplorerV3 } from './v3/components/EvidenceExplorerV3';
-import { AuditArchiveView } from './v3/components/AuditArchiveView';
-import { CitationDetailDrawer, SqlInspectorDrawer } from './v3/components/DrawersV3';
-
-function getInitialParam(key: string): string | null {
-  try {
-    return new URLSearchParams(window.location.search).get(key);
-  } catch {
-    return null;
-  }
-}
+import { buildFrozenBattles } from './v3/battles';
+import {
+  applyGuardedError,
+  applyGuardedSuccess,
+  CaseRequestGuard,
+  type GuardedLoadState,
+} from './v3/guards';
+import { probeLiveHealth, startLiveRun, subscribeLiveRunEvents } from './v3/liveClient';
+import {
+  createInitialStreamState,
+  reduceStreamEvent,
+  type LiveStreamState,
+} from './v3/streamState';
+import { LaunchpadStage } from './v3/components/LaunchpadStage';
+import { CollectorPodStage } from './v3/components/CollectorPodStage';
+import { DashboardShell } from './v3/components/DashboardShell';
+import { BusinessReportView } from './v3/components/BusinessReportView';
+import { TechHoodView } from './v3/components/TechHoodView';
+import { TechChapterModal } from './v3/components/TechChapterModal';
+import { InfoSheets } from './v3/components/InfoSheets';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<V3TabId>('story');
-  const [lang, setLang] = useState<V3Lang>(() => (getInitialParam('lang') === 'en' ? 'en' : 'zh'));
-  const [expMode, setExpMode] = useState<V3ExpMode>(() =>
-    getInitialParam('mode') === 'engineer' ? 'engineer' : 'reader'
+  const [stage, setStage] = useState<AppStage>('launchpad');
+  const [dashLayer, setDashLayer] = useState<DashLayer>('business');
+  const [presentMode, setPresentMode] = useState<boolean>(false);
+  const [activeSheet, setActiveSheet] = useState<'about' | 'local' | null>(null);
+  const [activeTile, setActiveTile] = useState<{ id: TechTileId; rect: DOMRect | null } | null>(
+    null
   );
-  const [presentMode, setPresentMode] = useState<boolean>(() => getInitialParam('present') === '1');
-  const [theme, setTheme] = useState<V3Theme>(() => {
-    try {
-      return localStorage.getItem('shipdiff_theme') === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
+
+  // Silent loopback health probe (<= 1.4s, never throws or logs errors when offline)
+  const [liveHealth, setLiveHealth] = useState<LiveHealth | null>(null);
+
+  // G09 anti-bleed guarded static bundle load
+  const guardRef = useRef(new CaseRequestGuard());
+  const [bundleState, setBundleState] = useState<GuardedLoadState<LoadedV3Bundle>>({
+    status: 'loading',
+    data: null,
+    error: null,
+    activeCaseId: 'filmora_version_cohort_audit',
   });
 
-  // Anti-bleed request generation guard (G09): errors take precedence, stale responses NEVER land!
-  const requestGenRef = useRef(0);
-  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [loadError, setLoadError] = useState<string>('');
-  const [bundle, setBundle] = useState<LoadedV3Bundle | null>(null);
+  // Active battle / capture session
+  const [activeBattleId, setActiveBattleId] = useState<BattleId>('filmora');
+  const [captureFromRect, setCaptureFromRect] = useState<DOMRect | null>(null);
+  const [offlinePlatforms, setOfflinePlatforms] = useState<PlatformId[]>([
+    'google_play',
+    'apple_rss',
+  ]);
 
-  const [selectedCitation, setSelectedCitation] = useState<CitationV3 | null>(null);
-  const [inspectedMetric, setInspectedMetric] = useState<MetricV3 | null>(null);
+  // Live SSE run state
+  const [liveTargets, setLiveTargets] = useState<LiveTargetSpec[]>([]);
+  const [liveStream, setLiveStream] = useState<LiveStreamState | null>(null);
+  const sseCleanupRef = useRef<(() => void) | null>(null);
 
-  const isZh = lang === 'zh';
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
-    try {
-      localStorage.setItem('shipdiff_theme', theme);
-    } catch {
-      // ignore
-    }
-  }, [theme]);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('present-mode', presentMode);
-  }, [presentMode]);
-
-  const fetchAll = useCallback(() => {
-    const gen = ++requestGenRef.current;
+  const loadBundle = useCallback(() => {
+    const token = guardRef.current.begin({
+      caseId: 'filmora_version_cohort_audit',
+      snapshotId: 'snap_filmora_9af9f357c082',
+      revision: 'rev_v3_1',
+    });
     const controller = new AbortController();
-    setLoadState('loading');
-    setLoadError('');
-    setSelectedCitation(null);
-    setInspectedMetric(null);
+    setBundleState((prev) => ({ ...prev, status: 'loading', error: null }));
 
     loadV3Bundle(controller.signal)
       .then((loaded) => {
-        if (gen !== requestGenRef.current) return;
-        setBundle(loaded);
-        setLoadState('ready');
+        setBundleState((prev) =>
+          applyGuardedSuccess(prev, guardRef.current, token, loaded, {
+            caseId: loaded.manifest.case_id,
+            snapshotId: loaded.manifest.snapshot_id,
+            revision: loaded.manifest.report_revision,
+          })
+        );
       })
       .catch((err: unknown) => {
-        if (gen !== requestGenRef.current) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        setBundle(null); // Clear stale data strictly on error (G09)
-        setLoadError(err instanceof Error ? err.message : String(err));
-        setLoadState('error');
+        const msg = err instanceof Error ? err.message : String(err);
+        setBundleState((prev) => applyGuardedError(prev, guardRef.current, token, msg));
       });
 
     return () => controller.abort();
   }, []);
 
   useEffect(() => {
-    return fetchAll();
-  }, [fetchAll]);
+    const cancel = loadBundle();
+    return cancel;
+  }, [loadBundle]);
 
-  // Keyboard shortcut `~` toggles Engineer Mode on desktop
+  useEffect(() => {
+    let alive = true;
+    probeLiveHealth(1400).then((health) => {
+      if (alive) setLiveHealth(health);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Synchronize lights-down theme class strictly with stage & layer
+  useEffect(() => {
+    const lightsDown = stage === 'capture' || (stage === 'dashboard' && dashLayer === 'tech');
+    document.body.classList.toggle('lights-down', lightsDown);
+  }, [stage, dashLayer]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('present-mode', presentMode);
+  }, [presentMode]);
+
+  // Global ESC key closes modals/sheets cleanly
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
-      if (e.key === '`' || e.key === '~') {
-        e.preventDefault();
-        setExpMode((m) => (m === 'reader' ? 'engineer' : 'reader'));
+      if (e.key === 'Escape') {
+        if (activeSheet) setActiveSheet(null);
+        else if (activeTile) setActiveTile(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  }, [activeSheet, activeTile]);
+
+  // Pointer radial spotlight on deep-space glass cards
+  useEffect(() => {
+    let pending = 0;
+    const onMove = (e: PointerEvent) => {
+      if (!document.body.classList.contains('lights-down')) return;
+      if (pending) return;
+      pending = requestAnimationFrame(() => {
+        pending = 0;
+        const el = (e.target as HTMLElement | null)?.closest('.glass') as HTMLElement | null;
+        if (el) {
+          const r = el.getBoundingClientRect();
+          el.style.setProperty('--mx', `${(e.clientX - r.left).toFixed(0)}px`);
+          el.style.setProperty('--my', `${(e.clientY - r.top).toFixed(0)}px`);
+        }
+      });
+    };
+    document.addEventListener('pointermove', onMove, { passive: true });
+    return () => {
+      document.removeEventListener('pointermove', onMove);
+      if (pending) cancelAnimationFrame(pending);
+    };
   }, []);
 
-  const isPublicSafe = bundle?.manifest.visibility === 'public_safe';
+  // Cleanup SSE subscription on unmount
+  useEffect(() => {
+    return () => {
+      sseCleanupRef.current?.();
+      sseCleanupRef.current = null;
+    };
+  }, []);
 
-  const tabs: { id: V3TabId; zh: string; en: string }[] = [
-    { id: 'story', zh: '版本复盘', en: 'Version Story' },
-    { id: 'review', zh: '复查结论', en: 'Review Agent' },
-    { id: 'evidence', zh: '证据原声', en: 'Evidence' },
-    { id: 'audit', zh: '审计排雷', en: 'Audit & Canary' },
-  ];
+  const frozenBattles = useMemo(
+    () => (bundleState.data ? buildFrozenBattles(bundleState.data) : []),
+    [bundleState.data]
+  );
+
+  const activeFrozenBattle = useMemo(
+    () =>
+      frozenBattles.find((b) => b.id === activeBattleId) ??
+      frozenBattles[0] ??
+      null,
+    [frozenBattles, activeBattleId]
+  );
+
+  const handleStartOffline = (
+    battleId: FrozenBattleId,
+    platforms: PlatformId[],
+    _category: CategoryId,
+    fromRect: DOMRect | null
+  ) => {
+    sseCleanupRef.current?.();
+    sseCleanupRef.current = null;
+    setActiveBattleId(battleId);
+    setOfflinePlatforms(platforms);
+    setCaptureFromRect(fromRect);
+    setActiveTile(null);
+    setDashLayer('business'); // Always enter Business Report first!
+    setStage('capture');
+  };
+
+  const handleStartLive = async (params: {
+    companyQuery: string;
+    targets: LiveTargetSpec[];
+    focusTopic: string;
+    mode: RunModeId;
+    category: CategoryId;
+    fromRect: DOMRect | null;
+  }) => {
+    sseCleanupRef.current?.();
+    sseCleanupRef.current = null;
+
+    const resp = await startLiveRun({
+      company_query: params.companyQuery,
+      targets: params.targets,
+      focus_topic: params.focusTopic,
+      mode: params.mode,
+      use_fixture: false,
+    });
+
+    const initial = createInitialStreamState({
+      runId: resp.run_id,
+      companyQuery: params.companyQuery,
+      mode: resp.mode,
+      sampleCap: resp.sample_cap,
+      caveatZh: resp.caveat_zh,
+    });
+
+    setActiveBattleId('live_run');
+    setLiveTargets(params.targets);
+    setLiveStream(initial);
+    setCaptureFromRect(params.fromRect);
+    setActiveTile(null);
+    setDashLayer('business');
+    setStage('capture');
+
+    sseCleanupRef.current = subscribeLiveRunEvents(
+      resp.run_id,
+      (ev) => {
+        setLiveStream((prev) => (prev ? reduceStreamEvent(prev, ev) : prev));
+      },
+      () => {
+        setLiveStream((prev) => {
+          if (!prev || prev.status === 'completed' || prev.status === 'failed') return prev;
+          return {
+            ...prev,
+            status: 'failed',
+            error: '与本机实时事件流断开连接，请确认 127.0.0.1:8787 正在运行。',
+          };
+        });
+      }
+    );
+  };
+
+  const handleNewRun = () => {
+    sseCleanupRef.current?.();
+    sseCleanupRef.current = null;
+    setActiveTile(null);
+    setStage('launchpad');
+  };
+
+  const handleCaptureFinish = (targetId: FrozenBattleId | 'live_run') => {
+    setActiveBattleId(targetId);
+    setDashLayer('business'); // Default to 100% plain-Chinese Business Report!
+    setStage('dashboard');
+  };
+
+  const dashboardTitle =
+    activeBattleId === 'live_run' && liveStream
+      ? `${liveStream.companyQuery} · 实时调研`
+      : activeBattleId === 'capcut_vs_filmora'
+        ? 'CapCut vs Filmora · 口碑与回复率对比'
+        : activeBattleId === 'dji_vs_insta360'
+          ? 'DJI vs Insta360 · 三平台隔离复盘'
+          : 'Filmora 版本口碑复盘';
+
+  const dashboardSubtitle =
+    dashLayer === 'business'
+      ? activeBattleId === 'live_run' && liveStream
+        ? liveStream.mode === 'fast_demo'
+          ? '现场快速 Demo · 趋势探测参考'
+          : '本机深度审计实时快照'
+        : '商业报告视图 · 全程无专业术语，2026-12-30 真实快照'
+      : bundleState.data
+        ? `技术引擎盖视图 · 快照 ${bundleState.data.manifest.snapshot_id} · 计算耗时 ${bundleState.data.manifest.measured_compute_ms ?? bundleState.data.manifest.real_duration_ms} ms`
+        : '技术引擎盖视图';
 
   return (
-    <div className="min-h-[100dvh] flex flex-col bg-[var(--apple-canvas)] text-[var(--apple-ink-1)]">
-      {/* 56px Sticky Apple Frosted-Glass TopBar */}
-      <header className="apple-glass-nav sticky top-0 z-40">
-        <div className="max-w-[1120px] mx-auto px-4 sm:px-6 min-h-[56px] py-2 flex flex-wrap items-center justify-between gap-3">
-          {/* Brand Mark */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            <span className="w-7 h-7 rounded-lg bg-[var(--apple-blue)] text-white inline-flex items-center justify-center font-bold text-xs shadow-xs">
-              SD
-            </span>
-            <span className="font-semibold tracking-tight text-sm text-[var(--apple-ink-1)]">
-              ShipDiff
-            </span>
-            <span className="hidden sm:inline text-xs px-2 py-0.5 rounded-full bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)]">
-              V3
-            </span>
-          </div>
+    <>
+      {/* Subtle static ambient light visible in Lights-Down stages */}
+      <div className="ambient" aria-hidden="true">
+        <span className="amb-orb amb-a" />
+        <span className="amb-orb amb-b" />
+        <span className="amb-orb amb-c" />
+      </div>
 
-          {/* Center Apple Segmented Navigation */}
-          <nav
-            aria-label={isZh ? '主导航' : 'Primary Navigation'}
-            className="flex items-center gap-1 p-1 rounded-full bg-[var(--apple-surface-subtle)] overflow-x-auto no-scrollbar max-w-full"
-          >
-            {tabs.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                    active
-                      ? 'bg-[var(--apple-surface)] text-[var(--apple-ink-1)] shadow-xs'
-                      : 'text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)]'
-                  }`}
-                >
-                  {isZh ? tab.zh : tab.en}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Right Controls: Reader/Engineer + 720p Present Mode + Lang + Theme */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <div className="inline-flex rounded-full p-0.5 bg-[var(--apple-surface-subtle)] text-xs">
-              <button
-                type="button"
-                onClick={() => setExpMode('reader')}
-                className={`px-2.5 py-1 rounded-full font-medium cursor-pointer ${
-                  expMode === 'reader'
-                    ? 'bg-[var(--apple-surface)] text-[var(--apple-ink-1)] shadow-xs'
-                    : 'text-[var(--apple-ink-2)]'
-                }`}
-              >
-                {isZh ? '简洁阅读' : 'Reader'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setExpMode('engineer')}
-                className={`px-2.5 py-1 rounded-full font-medium cursor-pointer ${
-                  expMode === 'engineer'
-                    ? 'bg-[var(--apple-blue)] text-white'
-                    : 'text-[var(--apple-ink-2)]'
-                }`}
-              >
-                {isZh ? '工程师模式' : 'Engineer'}
-              </button>
-            </div>
-
+      {bundleState.status === 'error' ? (
+        <main className="sd-view view-launcher" style={{ alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <div className="biz-card" style={{ maxWidth: 500, textAlign: 'center' }}>
+            <h2 className="biz-h2" style={{ color: '#b42318' }}>快照加载或完整性校验失败</h2>
+            <p className="biz-lead" style={{ fontSize: 14 }}>{bundleState.error}</p>
             <button
               type="button"
-              onClick={() => setPresentMode((v) => !v)}
-              title={isZh ? '720p 视频面试演示模式（放大字号、高对比、去毛玻璃）' : '720p Screen-Share Presentation Mode'}
-              className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium cursor-pointer ${
-                presentMode
-                  ? 'bg-[var(--apple-blue)] text-white'
-                  : 'bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)]'
-              }`}
+              className="btn-primary-pill"
+              style={{ marginTop: 16 }}
+              onClick={() => loadBundle()}
             >
-              <MonitorPlay className="w-3.5 h-3.5" />
-              <span>{isZh ? '演示模式' : 'Present'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
-              className="px-2.5 py-1.5 rounded-full text-xs font-medium bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)] cursor-pointer"
-            >
-              {isZh ? 'EN' : '中'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-              aria-label={isZh ? '切换深浅色' : 'Toggle theme'}
-              className="p-1.5 rounded-full bg-[var(--apple-surface-subtle)] text-[var(--apple-ink-2)] hover:text-[var(--apple-ink-1)] cursor-pointer"
-            >
-              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              重新加载快照
             </button>
           </div>
-        </div>
-      </header>
+        </main>
+      ) : !bundleState.data ? (
+        <main className="sd-view view-launcher" style={{ alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ fontSize: 14.5, color: '#6e6e73' }}>正在核验静态快照完整性…</div>
+        </main>
+      ) : (
+        <>
+          {stage === 'launchpad' && (
+            <LaunchpadStage
+              battles={frozenBattles}
+              liveHealth={liveHealth}
+              onStartOffline={handleStartOffline}
+              onStartLive={handleStartLive}
+              onOpenSheet={(s) => setActiveSheet(s)}
+            />
+          )}
 
-      {/* Main Container */}
-      <main className="flex-1 w-full max-w-[1120px] mx-auto px-4 sm:px-6 py-7 sm:py-9">
-        {loadState === 'error' ? (
-          <div className="apple-card p-10 text-center space-y-4 max-w-lg mx-auto">
-            <AlertCircle className="w-8 h-8 mx-auto text-[var(--apple-red)]" />
-            <h2 className="text-lg font-semibold text-[var(--apple-ink-1)]">
-              {isZh ? '快照加载失败（已清空旧数据防串案）' : 'Failed to Load Snapshot (Stale State Cleared)'}
-            </h2>
-            <p className="text-xs font-mono text-[var(--apple-ink-2)]">{loadError}</p>
-            <button
-              type="button"
-              onClick={() => fetchAll()}
-              className="inline-flex items-center gap-1.5 px-5 py-2 rounded-full text-sm font-medium bg-[var(--apple-blue)] text-white cursor-pointer"
+          {stage === 'capture' && activeFrozenBattle && (
+            <CollectorPodStage
+              source={
+                activeBattleId === 'live_run' && liveStream
+                  ? {
+                      kind: 'live',
+                      companyQuery: liveStream.companyQuery,
+                      mode: liveStream.mode,
+                      targets: liveTargets,
+                      streamState: liveStream,
+                    }
+                  : {
+                      kind: 'offline',
+                      battle: activeFrozenBattle,
+                      platforms: offlinePlatforms,
+                      bundle: bundleState.data,
+                    }
+              }
+              fromRect={captureFromRect}
+              onFinish={handleCaptureFinish}
+              onBackHome={handleNewRun}
+            />
+          )}
+
+          {stage === 'dashboard' && (
+            <DashboardShell
+              battleId={activeBattleId}
+              title={dashboardTitle}
+              subtitle={dashboardSubtitle}
+              layer={dashLayer}
+              presentMode={presentMode}
+              bundle={bundleState.data}
+              onChangeLayer={(next) => {
+                setActiveTile(null);
+                setDashLayer(next);
+              }}
+              onTogglePresent={() => setPresentMode((v) => !v)}
+              onNewRun={handleNewRun}
+              onOpenLocal={() => setActiveSheet('local')}
             >
-              <RotateCcw className="w-4 h-4" />
-              <span>{isZh ? '重试加载' : 'Retry'}</span>
-            </button>
-          </div>
-        ) : loadState === 'loading' || !bundle ? (
-          <div className="apple-card p-12 text-center text-sm text-[var(--apple-ink-2)]">
-            {isZh ? '正在校验快照摘要与版本清单…' : 'Verifying snapshot manifest…'}
-          </div>
-        ) : (
-          <>
-            {/* Preserve tab state via CSS visibility (zero unmount/rebuild lag!) */}
-            <div className={activeTab === 'story' ? 'block' : 'hidden'}>
-              <StoryView
-                report={bundle.primaryReport}
-                replayEvents={bundle.replayEvents}
-                lang={lang}
-                expMode={expMode}
-                isPublicSafe={isPublicSafe}
-                onInspectMetric={(m) => setInspectedMetric(m)}
-                onSelectCitation={(c) => setSelectedCitation(c)}
-                onGoToReview={() => setActiveTab('review')}
-              />
-            </div>
+              {dashLayer === 'business' ? (
+                <BusinessReportView
+                  battleId={activeBattleId}
+                  bundle={bundleState.data}
+                  liveHealth={liveHealth}
+                  liveStream={liveStream}
+                  onOpenTechHood={() => setDashLayer('tech')}
+                  onSwitchToFilmora={() => setActiveBattleId('filmora')}
+                />
+              ) : (
+                <TechHoodView
+                  battleId={activeBattleId}
+                  bundle={bundleState.data}
+                  liveStream={liveStream}
+                  modalOpen={Boolean(activeTile)}
+                  onOpenTile={(id, el) =>
+                    setActiveTile({ id, rect: el?.getBoundingClientRect() ?? null })
+                  }
+                />
+              )}
+            </DashboardShell>
+          )}
 
-            <div className={activeTab === 'review' ? 'block' : 'hidden'}>
-              <ReviewConclusionView
-                report={bundle.primaryReport}
-                presets={bundle.reviewPresets}
-                lang={lang}
-                onSelectCitation={(c) => setSelectedCitation(c)}
-              />
-            </div>
+          {dashLayer === 'tech' && activeTile && (
+            <TechChapterModal
+              tileId={activeTile.id}
+              bundle={bundleState.data}
+              liveStream={liveStream}
+              fromRect={activeTile.rect}
+              onClose={() => setActiveTile(null)}
+            />
+          )}
+        </>
+      )}
 
-            <div className={activeTab === 'evidence' ? 'block' : 'hidden'}>
-              <EvidenceExplorerV3
-                report={bundle.primaryReport}
-                lang={lang}
-                isPublicSafe={isPublicSafe}
-                onSelectCitation={(c) => setSelectedCitation(c)}
-              />
-            </div>
-
-            <div className={activeTab === 'audit' ? 'block' : 'hidden'}>
-              <AuditArchiveView
-                canary={bundle.canaryTestRun}
-                audit={bundle.historicalAudit}
-                evalV3={bundle.evalV3}
-                lang={lang}
-                onSelectCitation={(c) => setSelectedCitation(c)}
-              />
-            </div>
-          </>
-        )}
-      </main>
-
-      {/* Honest Neutral Footer */}
-      <footer className="max-w-[1120px] w-full mx-auto px-4 sm:px-6 py-6 border-t border-[var(--apple-hairline)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--apple-ink-3)]">
-        <span>
-          {isZh
-            ? 'ShipDiff V3 · 个人公开数据研究演示，非官方观点 · 访客播放静态包时模型请求数为 0'
-            : 'ShipDiff V3 · Personal public-data research demo (unofficial) · Zero visitor LLM requests'}
-        </span>
-        {bundle && (
-          <span className="font-mono">
-            {bundle.manifest.release_id} · {bundle.manifest.snapshot_id} · {bundle.manifest.visibility}
-          </span>
-        )}
-      </footer>
-
-      {/* Floating Drawers */}
-      <CitationDetailDrawer
-        citation={selectedCitation}
-        lang={lang}
-        expMode={expMode}
-        isPublicSafe={isPublicSafe}
-        onClose={() => setSelectedCitation(null)}
+      <InfoSheets
+        sheet={activeSheet}
+        bundle={bundleState.data}
+        onClose={() => setActiveSheet(null)}
       />
-      <SqlInspectorDrawer
-        metric={inspectedMetric}
-        lang={lang}
-        onClose={() => setInspectedMetric(null)}
-      />
-    </div>
+    </>
   );
 }
